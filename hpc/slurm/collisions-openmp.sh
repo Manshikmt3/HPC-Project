@@ -1,10 +1,10 @@
 #!/bin/bash
-#SBATCH --job-name=oure-grid-omp
+#SBATCH --job-name=oure-collision-omp
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
-#SBATCH --time=00:30:00
-#SBATCH --output=oure-grid-omp-%j.out
+#SBATCH --cpus-per-task=4
+#SBATCH --time=00:10:00
+#SBATCH --output=oure-collision-omp-%j.out
 
 set -euo pipefail
 
@@ -23,7 +23,7 @@ export OMP_PROC_BIND=close
 export OMP_PLACES=cores
 
 srun --cpu-bind=cores hpc/build/hpc-benchmark \
-  --workload collisions --implementation openmp --algorithm spatial_grid \
+  --workload collisions --implementation openmp --algorithm brute_force \
   --tle "$TLE_FILE" --js-reference "$REFERENCE_FILE" \
   --epoch "$EPOCH" --count "$SATELLITE_COUNT" --threshold-km "$THRESHOLD_KM" \
   --threads "$THREADS" --repetitions 5 --results "$RESULTS_FILE"

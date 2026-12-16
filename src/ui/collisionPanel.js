@@ -29,11 +29,14 @@ import {
 export default function CollisionPanel({
   positionsRef,
   velocitiesRef,
+  snapshotSimTimeRef,
   totalObjects = 1000,
   tles = [],
   selectedPair = null,
   onSelectPair = () => {},
   onSelectEvent = () => {},
+  onEventsChange = () => {},
+  onRiskThresholdsChange = () => {},
   isOpen = true,
   onClose = () => {}
 }) {
@@ -43,6 +46,21 @@ export default function CollisionPanel({
     typeof navigator !== "undefined" ? Math.min(4, navigator.hardwareConcurrency || 4) : 4
   );
   const [isRunning, setIsRunning] = useState(false);
+  const [detectionError, setDetectionError] = useState("");
+  const [eventSearch, setEventSearch] = useState("");
+  const [eventRiskFilter, setEventRiskFilter] = useState("all");
+  const [eventSort, setEventSort] = useState("distance-asc");
+
+  // Configurable demonstration thresholds (km)
+  const [screeningThresholdKm, setScreeningThresholdKm] = useState(
+    COLLISION_CONFIG.maxDistanceThresholdKm
+  );
+  const [warningThresholdKm, setWarningThresholdKm] = useState(
+    COLLISION_CONFIG.risk.warningKm
+  );
+  const [criticalThresholdKm, setCriticalThresholdKm] = useState(
+    COLLISION_CONFIG.risk.criticalKm
+  );
 
   // Auto re-check state
   const [autoRecheck, setAutoRecheck] = useState(false);
@@ -86,51 +104,118 @@ export default function CollisionPanel({
   // Execute Detection Run
   const handleRunDetection = useCallback(async () => {
     const pos = positionsRef?.current;
-    if (!pos || pos.length < 3) return;
+    if (!pos || pos.length < 3 || !tles.length) {
+      setDetectionError("No current satellite position snapshot is available.");
+      return;
+    }
 
     setIsRunning(true);
+    setDetectionError("");
     const vel = velocitiesRef?.current || null;
-    const n = Math.min(totalObjects, Math.floor(pos.length / 3));
+    const n = Math.min(totalObjects, tles.length, Math.floor(pos.length / 3));
+    const snapshotMs = snapshotSimTimeRef?.current;
+    if (!Number.isFinite(snapshotMs) || snapshotMs <= 0) {
+      setDetectionError("Waiting for a complete satellite snapshot at one simulation timestamp.");
+      setIsRunning(false);
+      return;
+    }
+    const satIds = tles.slice(0, n).map((t) => t.noradId);
+    const timestamps = new Array(n).fill(snapshotMs);
+    const safeCritical = criticalThresholdKm;
+    const safeWarning = warningThresholdKm;
+    const safeScreening = screeningThresholdKm;
+    let validPositionCount = 0;
+    for (let index = 0; index < n; index += 1) {
+      const offset = index * 3;
+      if (
+        Number.isFinite(pos[offset]) &&
+        Number.isFinite(pos[offset + 1]) &&
+        Number.isFinite(pos[offset + 2])
+      ) {
+        validPositionCount += 1;
+      }
+    }
+    const options = {
+      satIds,
+      timestamps,
+      riskThresholds: {
+        criticalKm: safeCritical,
+        warningKm: safeWarning,
+      },
+    };
 
     try {
       let runResult;
 
       if (mode === "sequential") {
-        runResult = runSequentialCollisionDetection(pos, vel, n, COLLISION_CONFIG.maxDistanceThresholdKm);
+        runResult = runSequentialCollisionDetection(pos, vel, n, safeScreening, options);
         setParityStatus({ matches: true, message: "Baseline sequential execution" });
       } else {
         // Parallel mode execution
-        runResult = await parallelEngineRef.current.run(pos, vel, n, COLLISION_CONFIG.maxDistanceThresholdKm);
+        runResult = await parallelEngineRef.current.run(pos, vel, n, safeScreening, options);
 
         // Verification against sequential baseline
-        const seqResult = runSequentialCollisionDetection(pos, vel, n, COLLISION_CONFIG.maxDistanceThresholdKm);
+        const seqResult = runSequentialCollisionDetection(pos, vel, n, safeScreening, options);
         const parity = compareCollisionResults(seqResult.events, runResult.events);
         setParityStatus(parity);
       }
 
-      setEvents(runResult.events);
+      const sortedEvents = [...runResult.events].sort((a, b) => a.distance - b.distance);
+      const highCount = sortedEvents.filter((e) => e.riskLevel === "high").length;
+      const mediumCount = sortedEvents.filter((e) => e.riskLevel === "medium").length;
+      const lowCount = sortedEvents.filter((e) => e.riskLevel === "low").length;
+      const minSeparationKm = sortedEvents.length > 0 ? sortedEvents[0].distance : null;
+
+      setDetectionError("");
+      setEvents(sortedEvents);
+      onEventsChange(sortedEvents);
       setLastRunStats({
         timeMs: runResult.executionTimeMs,
         pairsChecked: runResult.candidatePairsCount,
-        collisionsFound: runResult.events.length,
+        possiblePairs: (n * (n - 1)) / 2,
+        collisionsFound: sortedEvents.length,
+        highCount,
+        mediumCount,
+        lowCount,
+        minSeparationKm,
         objectsScanned: n,
+        validPositions: validPositionCount,
+        invalidPositions: n - validPositionCount,
         mode: runResult.mode,
         workers: mode === "parallel" ? workerCount : 1,
+        simTimestampUtc: new Date(snapshotMs).toISOString().replace(".000Z", "Z"),
         timestamp: new Date().toLocaleTimeString()
       });
 
-      // Highlight first collision if any
-      if (runResult.events.length > 0) {
-        const top = runResult.events[0];
+      // Highlight closest pair if any
+      if (sortedEvents.length > 0) {
+        const top = sortedEvents[0];
         onSelectPair([top.objectA, top.objectB]);
         setFocusedEvent(top);
+      } else {
+        setFocusedEvent(null);
       }
     } catch (err) {
       console.error("Collision detection run error:", err);
+      setDetectionError(err instanceof Error ? err.message : "Collision detection failed.");
     } finally {
       setIsRunning(false);
     }
-  }, [positionsRef, velocitiesRef, totalObjects, mode, workerCount, onSelectPair]);
+  }, [
+    positionsRef,
+    velocitiesRef,
+    snapshotSimTimeRef,
+    totalObjects,
+    tles,
+    mode,
+    workerCount,
+    criticalThresholdKm,
+    warningThresholdKm,
+    screeningThresholdKm,
+    setDetectionError,
+    onSelectPair,
+    onEventsChange,
+  ]);
 
   // Auto Re-check timer
   useEffect(() => {
@@ -201,12 +286,41 @@ export default function CollisionPanel({
     document.body.removeChild(link);
   };
 
-  const getObjectName = (idx) => {
-    if (tles && tles[idx] && tles[idx].name) {
-      return tles[idx].name;
+  const getObjectLabel = (idx) => {
+    const sat = tles && tles[idx];
+    if (sat && sat.name) {
+      return sat.noradId ? `${sat.name} (${sat.noradId})` : sat.name;
     }
     return `OBJ-${idx.toString().padStart(4, "0")}`;
   };
+
+  const getObjectNoradId = (idx) => {
+    const sat = tles && tles[idx];
+    return sat?.noradId || String(idx);
+  };
+
+  const visibleEvents = events
+    .filter((event) => {
+      if (eventRiskFilter !== "all" && event.riskLevel !== eventRiskFilter) {
+        return false;
+      }
+      const query = eventSearch.trim().toLowerCase();
+      if (!query) return true;
+      return `${getObjectLabel(event.objectA)} ${getObjectLabel(event.objectB)}`
+        .toLowerCase()
+        .includes(query);
+    })
+    .sort((left, right) => {
+      const descending = eventSort.endsWith("desc");
+      let difference;
+      if (eventSort.startsWith("risk")) {
+        const order = { high: 0, medium: 1, low: 2 };
+        difference = order[left.riskLevel] - order[right.riskLevel];
+      } else {
+        difference = left.distance - right.distance;
+      }
+      return descending ? -difference : difference;
+    });
 
   if (!isOpen) return null;
 
@@ -292,6 +406,14 @@ export default function CollisionPanel({
 
       {/* Main Body */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {detectionError && activeTab === "detection" && (
+          <div
+            className="rounded-lg border border-rose-500/40 bg-rose-950/60 px-3 py-2 text-xs text-rose-200"
+            role="alert"
+          >
+            {detectionError}
+          </div>
+        )}
         {activeTab === "detection" ? (
           <>
             {/* Mode Selector & Execution Trigger */}
@@ -411,6 +533,89 @@ export default function CollisionPanel({
                 </div>
               </div>
 
+              {/* Configurable Demonstration Risk Thresholds */}
+              <div className="space-y-2 pt-2 border-t border-slate-800 text-[11px] font-mono">
+                <div className="flex items-center justify-between text-slate-300">
+                  <span className="font-bold uppercase text-[10px]">Thresholds (km · demo)</span>
+                  <span className="text-[10px] text-slate-400">Configurable</span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <label className="space-y-1">
+                    <span className="block text-[10px] text-rose-400">Critical (km)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={Math.max(0, warningThresholdKm - 0.1)}
+                      step={0.1}
+                      value={criticalThresholdKm}
+                      onChange={(e) => {
+                        const value = Number(e.target.value);
+                        if (Number.isFinite(value)) {
+                          const nextCriticalKm = Math.max(
+                            0,
+                            Math.min(warningThresholdKm - 0.1, value)
+                          );
+                          setCriticalThresholdKm(nextCriticalKm);
+                          onRiskThresholdsChange({
+                            criticalKm: nextCriticalKm,
+                            warningKm: warningThresholdKm,
+                          });
+                        }
+                      }}
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[10px] text-amber-400">Warning (km)</span>
+                    <input
+                      type="number"
+                      min={criticalThresholdKm + 0.1}
+                      max={screeningThresholdKm - 0.1}
+                      step={0.1}
+                      value={warningThresholdKm}
+                      onChange={(e) => {
+                        const value = Number(e.target.value);
+                        if (Number.isFinite(value)) {
+                          const nextWarningKm =
+                            Math.max(
+                              criticalThresholdKm + 0.1,
+                              Math.min(screeningThresholdKm - 0.1, value)
+                            );
+                          setWarningThresholdKm(nextWarningKm);
+                          onRiskThresholdsChange({
+                            criticalKm: criticalThresholdKm,
+                            warningKm: nextWarningKm,
+                          });
+                        }
+                      }}
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[10px] text-emerald-400">Screen (km)</span>
+                    <input
+                      type="number"
+                      min={warningThresholdKm + 0.1}
+                      max={1000}
+                      step={0.1}
+                      value={screeningThresholdKm}
+                      onChange={(e) => {
+                        const value = Number(e.target.value);
+                        if (Number.isFinite(value)) {
+                          setScreeningThresholdKm(
+                            Math.max(warningThresholdKm + 0.1, Math.min(1000, value))
+                          );
+                        }
+                      }}
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
+                    />
+                  </label>
+                </div>
+                <p className="text-[10px] leading-relaxed text-slate-400">
+                  HIGH ≤ {criticalThresholdKm} km (critical) · MEDIUM ≤ {warningThresholdKm} km (warning) · LOW &gt; {warningThresholdKm} km. Demonstration thresholds only.
+                </p>
+              </div>
+
               {/* Run Trigger Button */}
               <button
                 onClick={handleRunDetection}
@@ -429,54 +634,100 @@ export default function CollisionPanel({
 
             {/* Live Counters Banner */}
             {lastRunStats && (
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 font-mono text-[11px]">
-                <div
-                  style={{ backgroundColor: "var(--bg)", borderColor: "var(--panel-border)" }}
-                  className="rounded-lg border p-2 text-center"
-                >
-                  <div style={{ color: "var(--text-dim)" }} className="text-[10px] uppercase">
-                    Objects
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 font-mono text-[11px]">
+                  <div
+                    style={{ backgroundColor: "var(--bg)", borderColor: "var(--panel-border)" }}
+                    className="rounded-lg border p-2 text-center"
+                  >
+                    <div style={{ color: "var(--text-dim)" }} className="text-[10px] uppercase">
+                      Satellites processed
+                    </div>
+                    <div className="text-slate-100 font-bold text-sm">
+                      {lastRunStats.objectsScanned}
+                    </div>
                   </div>
-                  <div className="text-slate-100 font-bold text-sm">
-                    {lastRunStats.objectsScanned}
+
+                  <div
+                    style={{ backgroundColor: "var(--bg)", borderColor: "var(--panel-border)" }}
+                    className="rounded-lg border p-2 text-center"
+                  >
+                    <div style={{ color: "var(--text-dim)" }} className="text-[10px] uppercase">
+                      Valid positions
+                    </div>
+                    <div className="text-slate-100 font-bold text-sm">
+                      {lastRunStats.validPositions}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{ backgroundColor: "var(--bg)", borderColor: "var(--panel-border)" }}
+                    className="rounded-lg border p-2 text-center"
+                  >
+                    <div style={{ color: "var(--text-dim)" }} className="text-[10px] uppercase">
+                      Candidate pairs checked
+                    </div>
+                    <div className="text-amber-300 font-bold text-sm">
+                      {lastRunStats.pairsChecked.toLocaleString()}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{ backgroundColor: "var(--bg)", borderColor: "var(--panel-border)" }}
+                    className="rounded-lg border p-2 text-center"
+                  >
+                    <div style={{ color: "var(--text-dim)" }} className="text-[10px] uppercase">
+                      Unique close approaches
+                    </div>
+                    <div className="text-rose-400 font-bold text-sm">
+                      {lastRunStats.collisionsFound}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{ backgroundColor: "var(--bg)", borderColor: "var(--panel-border)" }}
+                    className="rounded-lg border p-2 text-center"
+                  >
+                    <div style={{ color: "var(--text-dim)" }} className="text-[10px] uppercase">
+                      Minimum separation
+                    </div>
+                    <div style={{ color: "var(--accent)" }} className="font-bold text-sm">
+                      {lastRunStats.minSeparationKm !== null
+                        ? `${lastRunStats.minSeparationKm.toFixed(3)} km`
+                        : "—"}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{ backgroundColor: "var(--bg)", borderColor: "var(--panel-border)" }}
+                    className="rounded-lg border p-2 text-center"
+                  >
+                    <div style={{ color: "var(--text-dim)" }} className="text-[10px] uppercase">
+                      Detection time
+                    </div>
+                    <div className="text-emerald-400 font-bold text-sm">
+                      {lastRunStats.timeMs.toFixed(1)} ms
+                    </div>
                   </div>
                 </div>
 
                 <div
                   style={{ backgroundColor: "var(--bg)", borderColor: "var(--panel-border)" }}
-                  className="rounded-lg border p-2 text-center"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 font-mono text-[10px]"
                 >
-                  <div style={{ color: "var(--text-dim)" }} className="text-[10px] uppercase">
-                    Pairs Checked
+                  <div className="flex items-center gap-3">
+                    <span className="text-rose-400 font-bold">HIGH: {lastRunStats.highCount}</span>
+                    <span className="text-amber-400 font-bold">MED: {lastRunStats.mediumCount}</span>
+                    <span className="text-emerald-400 font-bold">LOW: {lastRunStats.lowCount}</span>
                   </div>
-                  <div style={{ color: "var(--accent)" }} className="font-bold text-sm">
-                    {lastRunStats.pairsChecked.toLocaleString()}
-                  </div>
+                  <span className="text-slate-400">{lastRunStats.simTimestampUtc}</span>
                 </div>
-
-                <div
-                  style={{ backgroundColor: "var(--bg)", borderColor: "var(--panel-border)" }}
-                  className="rounded-lg border p-2 text-center"
-                >
-                  <div style={{ color: "var(--text-dim)" }} className="text-[10px] uppercase">
-                    Collisions
-                  </div>
-                  <div className="text-rose-400 font-bold text-sm">
-                    {lastRunStats.collisionsFound}
-                  </div>
-                </div>
-
-                <div
-                  style={{ backgroundColor: "var(--bg)", borderColor: "var(--panel-border)" }}
-                  className="rounded-lg border p-2 text-center"
-                >
-                  <div style={{ color: "var(--text-dim)" }} className="text-[10px] uppercase">
-                    Latency
-                  </div>
-                  <div className="text-emerald-400 font-bold text-sm">
-                    {lastRunStats.timeMs.toFixed(1)} ms
-                  </div>
-                </div>
+                <p className="text-[10px] text-slate-400">
+                  Invalid positions rejected: {lastRunStats.invalidPositions} · Candidate pairs checked:{" "}
+                  {lastRunStats.pairsChecked.toLocaleString()} of{" "}
+                  {lastRunStats.possiblePairs.toLocaleString()} possible unique pairs · Current-proximity
+                  thresholds are demonstration-only.
+                </p>
               </div>
             )}
 
@@ -492,7 +743,7 @@ export default function CollisionPanel({
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Crosshair className="h-4 w-4 text-cyan-400" />
-                    <span className="font-bold text-slate-100">CONJUNCTION TELEMETRY</span>
+                      <span className="font-bold text-slate-100">CURRENT PROXIMITY</span>
                   </div>
                   <span
                     className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
@@ -509,38 +760,95 @@ export default function CollisionPanel({
 
                 <div className="grid grid-cols-2 gap-2 text-[11px] pt-1">
                   <div>
-                    <span className="text-slate-400">Target A: </span>
-                    <span className="text-cyan-300 font-bold">{getObjectName(focusedEvent.objectA)}</span>
+                    <span className="text-slate-400">Sat 1: </span>
+                    <span className="text-cyan-300 font-bold">{getObjectLabel(focusedEvent.objectA)}</span>
+                    <div className="text-[10px] text-slate-400">NORAD ID: {getObjectNoradId(focusedEvent.objectA)}</div>
                   </div>
                   <div>
-                    <span className="text-slate-400">Target B: </span>
-                    <span className="text-rose-300 font-bold">{getObjectName(focusedEvent.objectB)}</span>
+                    <span className="text-slate-400">Sat 2: </span>
+                    <span className="text-rose-300 font-bold">{getObjectLabel(focusedEvent.objectB)}</span>
+                    <div className="text-[10px] text-slate-400">NORAD ID: {getObjectNoradId(focusedEvent.objectB)}</div>
                   </div>
                   <div>
-                    <span className="text-slate-400">Separation: </span>
+                    <span className="text-slate-400">Current Sep: </span>
                     <span className="text-slate-100 font-bold">{focusedEvent.distance.toFixed(3)} km</span>
                   </div>
                   <div>
                     <span className="text-slate-400">Rel Speed: </span>
                     <span className="text-slate-100 font-bold">{focusedEvent.relativeSpeed.toFixed(2)} km/s</span>
                   </div>
-                  <div>
-                    <span className="text-slate-400">TCA Time: </span>
-                    <span className="text-slate-100 font-bold">{focusedEvent.timeOfClosestApproach.toFixed(1)} s</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-400">Miss Dist: </span>
-                    <span className="text-slate-100 font-bold">{focusedEvent.closestApproachDistance.toFixed(3)} km</span>
-                  </div>
+                  {focusedEvent.predictionAvailable ? (
+                    <>
+                      <div>
+                        <span className="text-slate-400">Linear TCA: </span>
+                        <span className="text-slate-100 font-bold">
+                          {focusedEvent.timeOfClosestApproach > 0
+                            ? `${focusedEvent.timeOfClosestApproach.toFixed(1)} s`
+                            : "No future TCA"}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Linear min. separation: </span>
+                        <span className="text-slate-100 font-bold">
+                          {focusedEvent.closestApproachDistance.toFixed(3)} km
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="col-span-2 text-slate-400">
+                      Predicted approach unavailable: valid relative velocities were not supplied.
+                    </div>
+                  )}
                 </div>
+                {lastRunStats?.simTimestampUtc && (
+                  <div className="text-[10px] text-slate-400 pt-1 border-t border-slate-800">
+                    Snapshot: {lastRunStats.simTimestampUtc} · Current proximity, not a confirmed collision
+                    {focusedEvent.predictionAvailable
+                      ? ` · Linear relative-motion estimate, ${COLLISION_CONFIG.maxTimeHorizonSec} s horizon`
+                      : ""}
+                  </div>
+                )}
               </div>
             )}
 
             {/* Collision Event List */}
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs font-mono text-slate-400">
-                <span>DETECTED ENCOUNTERS ({events.length})</span>
+                <span>CURRENT-PROXIMITY CANDIDATES ({events.length})</span>
                 <span className="text-[10px]">Click row to focus 3D camera</span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto_auto]">
+                <input
+                  aria-label="Search close approaches by satellite name or NORAD ID"
+                  className="min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-[11px] text-slate-100 placeholder:text-slate-500"
+                  onChange={(event) => setEventSearch(event.target.value)}
+                  placeholder="Search name or NORAD ID"
+                  type="search"
+                  value={eventSearch}
+                />
+                <select
+                  aria-label="Filter close approaches by risk"
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-2 text-[11px] text-slate-100"
+                  onChange={(event) => setEventRiskFilter(event.target.value)}
+                  value={eventRiskFilter}
+                >
+                  <option value="all">All risks</option>
+                  <option value="high">High</option>
+                  <option value="medium">Medium</option>
+                  <option value="low">Low</option>
+                </select>
+                <select
+                  aria-label="Sort close approaches"
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-2 text-[11px] text-slate-100"
+                  onChange={(event) => setEventSort(event.target.value)}
+                  value={eventSort}
+                >
+                  <option value="distance-asc">Separation ↑</option>
+                  <option value="distance-desc">Separation ↓</option>
+                  <option value="risk-asc">Risk: high first</option>
+                  <option value="risk-desc">Risk: low first</option>
+                </select>
               </div>
 
               {events.length === 0 ? (
@@ -549,11 +857,18 @@ export default function CollisionPanel({
                   className="rounded-xl border p-6 text-center font-mono text-xs text-slate-400"
                 >
                   <Activity className="h-6 w-6 mx-auto text-slate-600 mb-2" />
-                  <span>No active conjunctions detected under {COLLISION_CONFIG.maxDistanceThresholdKm} km threshold.</span>
+                  <span>No close-approach candidates detected in the current snapshot.</span>
+                </div>
+              ) : visibleEvents.length === 0 ? (
+                <div
+                  style={{ backgroundColor: "var(--bg)", borderColor: "var(--panel-border)" }}
+                  className="rounded-xl border p-4 text-center font-mono text-xs text-slate-400"
+                >
+                  No candidates match the current search and risk filter.
                 </div>
               ) : (
                 <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
-                  {events.map((ev, idx) => {
+                  {visibleEvents.map((ev, idx) => {
                     const isSelected = selectedPair && selectedPair[0] === ev.objectA && selectedPair[1] === ev.objectB;
                     return (
                       <div
@@ -581,10 +896,10 @@ export default function CollisionPanel({
                           />
                           <div>
                             <div className="font-bold text-slate-200 text-[11px]">
-                              {getObjectName(ev.objectA)} ↔ {getObjectName(ev.objectB)}
+                              {getObjectLabel(ev.objectA)} ↔ {getObjectLabel(ev.objectB)}
                             </div>
                             <div className="text-[10px] text-slate-400">
-                              Dist: {ev.distance.toFixed(2)} km · Vrel: {ev.relativeSpeed.toFixed(1)} km/s
+                              Current separation: {ev.distance.toFixed(3)} km · Vrel: {ev.relativeSpeed.toFixed(1)} km/s
                             </div>
                           </div>
                         </div>
@@ -602,7 +917,11 @@ export default function CollisionPanel({
                             {ev.riskLevel}
                           </span>
                           <div className="text-[10px] text-slate-400 mt-0.5">
-                            TCA: {ev.timeOfClosestApproach.toFixed(0)}s
+                            {ev.predictionAvailable
+                              ? ev.timeOfClosestApproach > 0
+                                ? `Linear TCA: ${ev.timeOfClosestApproach.toFixed(0)} s`
+                                : "No future linear TCA"
+                              : "TCA unavailable"}
                           </div>
                         </div>
                       </div>

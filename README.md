@@ -11,7 +11,11 @@ npm run dev
 
 Open `http://localhost:3000`. The Earth monitor is at `/radar`; the HPC results dashboard is at `/hpc`.
 
-The monitor retains the existing Earth model, textures, lighting, satellite/orbit rendering, TLE input, JavaScript SGP4 propagation, browser workers, and collision detection. The Sun and Moon models and their related interface have been removed.
+The monitor retains the existing Earth model, textures, lighting, satellite/orbit rendering, TLE input, JavaScript SGP4 propagation, browser workers, and collision detection. TLEs are checked for matching NORAD IDs and standard 69-character checksums. Exact repeats are collapsed; when one NORAD ID has distinct TLE epochs, the record nearest the fixed simulation start time (or requested HPC epoch) is selected. Different element sets at the same epoch are rejected as ambiguous. The viewer never fabricates satellites when a requested count exceeds the unique catalog. The active snapshot currently contains 1,544 records representing 1,516 NORAD IDs, including 28 exact repeated records and no alternate-epoch records.
+
+Satellite.js supplies positions in kilometres in the TEME frame. Each propagation tick is evaluated at one shared simulation timestamp and is published only after all workers finish. Pair separation is calculated from those 3D TEME positions; the globe uses a display-axis permutation and GST Earth orientation, and invalid positions are excluded from the point cloud rather than placed at the origin.
+
+LOW/MEDIUM/HIGH are configurable demonstration proximity bands (default critical 10 km, warning 50 km), not operational risk standards or collision probabilities. Current separation is distinct from the optional short-horizon linear relative-velocity estimate (up to 300 seconds); it is not a full future SGP4 conjunction prediction. Invalid/missing velocities suppress the prediction fields. A close approach is not a confirmed collision.
 
 The `/hpc` dashboard reads measured rows from `public/data/hpc-results.csv`. It supports workload and implementation filters, speedup/efficiency/scalability charts, CSV download, and benchmark command generation. It does not run native binaries from the browser; run benchmarks locally or on a cluster, then refresh the dashboard to load the results.
 
@@ -26,7 +30,14 @@ Build and run the native self-tests:
 ```powershell
 npm run hpc:build
 npm run hpc:test
+npm run test:collision
 ```
+
+`test:collision` exercises deterministic 3D distance, configurable risk thresholds,
+NORAD identity and ordering, duplicate-TLE and alternate-epoch selection, same-name,
+reversed-pair, invalid-position, and timestamp-mismatch cases. The native `hpc:test`
+suite checks self-pairs, duplicate IDs, stable-ID parity, sequential/OpenMP output, and
+brute-force/spatial-grid equivalence.
 
 `hpc:test` builds the executable and checks collision-pair uniqueness, invalid positions, spatial-grid parity, and OpenMP parity.
 

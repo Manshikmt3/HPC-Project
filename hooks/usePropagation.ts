@@ -8,17 +8,20 @@ export interface PropagationState {
   positionsRef: React.MutableRefObject<Float32Array>;
   velocitiesRef: React.MutableRefObject<Float32Array>;
   simTimeRef: React.MutableRefObject<number>;
+  snapshotSimTimeRef: React.MutableRefObject<number>;
   latencyMs: number;
 }
 
 export function usePropagation(
   tles: Tle[],
   workerCount: number,
-  speed: number
+  speed: number,
+  initialSimTimeMs?: number
 ): PropagationState {
   const positionsRef = useRef<Float32Array>(new Float32Array(0));
   const velocitiesRef = useRef<Float32Array>(new Float32Array(0));
   const simTimeRef = useRef<number>(0);
+  const snapshotSimTimeRef = useRef<number>(0);
   const [latencyMs, setLatencyMs] = useState<number>(0);
 
   // Keep speed in a ref so requestAnimationFrame always accesses latest speed
@@ -29,18 +32,36 @@ export function usePropagation(
   }, [speed]);
 
   useEffect(() => {
-    if (simTimeRef.current === 0) {
-      simTimeRef.current = Date.now();
+    const totalSats = tles.length;
+    if (totalSats === 0) {
+      positionsRef.current = new Float32Array(0);
+      velocitiesRef.current = new Float32Array(0);
+      snapshotSimTimeRef.current = 0;
+      return;
     }
 
-    const totalSats = tles.length;
-    if (totalSats === 0) return;
+    if (simTimeRef.current === 0) {
+      simTimeRef.current =
+        initialSimTimeMs !== undefined && Number.isFinite(initialSimTimeMs)
+          ? initialSimTimeMs
+          : Date.now();
+    }
 
-    // Allocate flat Float32Array
-    positionsRef.current = new Float32Array(totalSats * 3);
-    velocitiesRef.current = new Float32Array(totalSats * 3);
+    // Initialize published buffers with NaN so unpropagated indices are never mistaken for (0, 0, 0)
+    const initPos = new Float32Array(totalSats * 3);
+    initPos.fill(NaN);
+    const initVel = new Float32Array(totalSats * 3);
+    initVel.fill(NaN);
+    positionsRef.current = initPos;
+    velocitiesRef.current = initVel;
+    snapshotSimTimeRef.current = 0;
 
-    // Number of workers to spawn (clamped between 1 and workerCount)
+    // Staging buffers for atomic tick publication (guarantees all satellites share one timestamp)
+    let stagingPos: Float32Array<ArrayBufferLike> = new Float32Array(totalSats * 3);
+    let stagingVel: Float32Array<ArrayBufferLike> = new Float32Array(totalSats * 3);
+    stagingPos.fill(NaN);
+    stagingVel.fill(NaN);
+
     const effectiveWorkers = Math.max(1, Math.min(workerCount, totalSats));
     const workers: Worker[] = [];
     const ranges: { start: number; length: number }[] = [];
@@ -57,7 +78,6 @@ export function usePropagation(
       currentStart += chunkLen;
     }
 
-    // Spawn workers
     for (let w = 0; w < effectiveWorkers; w++) {
       const worker = new Worker(
         new URL("../workers/propagator.worker.ts", import.meta.url),
@@ -74,38 +94,97 @@ export function usePropagation(
       workers.push(worker);
     }
 
-    // Tick orchestration and back-pressure
     let animFrameId: number;
     let pendingWorkers = 0;
+    let currentTickId = 0;
+    let currentTickSimTime = 0;
     let tickStartTime = 0;
     let lastTimestamp = performance.now();
     const latencies: number[] = [];
+    const settledWorkers = new Set<number>();
 
-    // Message handler for worker responses
-    workers.forEach((worker) => {
+    const publishSnapshot = (simTime: number) => {
+      const publishedPos = positionsRef.current;
+      const publishedVel = velocitiesRef.current;
+      positionsRef.current = stagingPos;
+      velocitiesRef.current = stagingVel;
+      snapshotSimTimeRef.current = simTime;
+
+      stagingPos = publishedPos;
+      stagingVel = publishedVel;
+
+      const tickDuration = performance.now() - tickStartTime;
+      latencies.push(tickDuration);
+      if (latencies.length > 10) {
+        latencies.shift();
+      }
+
+      const avgLatency =
+        latencies.reduce((sum, val) => sum + val, 0) / latencies.length;
+      setLatencyMs(Math.round(avgLatency * 10) / 10);
+    };
+
+    workers.forEach((worker, workerIndex) => {
       worker.onmessage = (event: MessageEvent<WorkerResultMessage>) => {
-        const { positions, velocities, workerIndex } = event.data;
+        const {
+          positions,
+          velocities,
+          workerIndex: responseWorkerIndex,
+          tickId,
+          simTime,
+        } = event.data;
+        if (tickId !== currentTickId || settledWorkers.has(workerIndex)) return;
+
         const range = ranges[workerIndex];
-
-        if (range && positions) {
-          positionsRef.current.set(positions, range.start * 3);
+        if (
+          responseWorkerIndex !== workerIndex ||
+          simTime !== currentTickSimTime ||
+          !range
+        ) {
+          console.error(`Propagation worker ${workerIndex} returned a mismatched snapshot`);
+          if (range) {
+            stagingPos.fill(NaN, range.start * 3, (range.start + range.length) * 3);
+            stagingVel.fill(NaN, range.start * 3, (range.start + range.length) * 3);
+          }
+          settledWorkers.add(workerIndex);
+          pendingWorkers--;
+          if (pendingWorkers === 0) {
+            publishSnapshot(currentTickSimTime);
+          }
+          return;
         }
-        if (range && velocities && velocitiesRef.current) {
-          velocitiesRef.current.set(velocities, range.start * 3);
+
+        if (range && positions?.length === range.length * 3) {
+          stagingPos.set(positions, range.start * 3);
+        } else if (range) {
+          stagingPos.fill(NaN, range.start * 3, (range.start + range.length) * 3);
+        }
+        if (range && velocities?.length === range.length * 3) {
+          stagingVel.set(velocities, range.start * 3);
+        } else if (range) {
+          stagingVel.fill(NaN, range.start * 3, (range.start + range.length) * 3);
         }
 
+        settledWorkers.add(workerIndex);
         pendingWorkers--;
 
-        if (pendingWorkers <= 0) {
-          const tickDuration = performance.now() - tickStartTime;
-          latencies.push(tickDuration);
-          if (latencies.length > 10) {
-            latencies.shift();
-          }
+        if (pendingWorkers === 0) {
+          publishSnapshot(currentTickSimTime);
+        }
+      };
 
-          const avgLatency =
-            latencies.reduce((sum, val) => sum + val, 0) / latencies.length;
-          setLatencyMs(Math.round(avgLatency * 10) / 10);
+      worker.onerror = (error) => {
+        console.error(`Propagation worker ${workerIndex} failed:`, error.message);
+        if (pendingWorkers <= 0 || settledWorkers.has(workerIndex)) return;
+        const range = ranges[workerIndex];
+        if (range) {
+          stagingPos.fill(NaN, range.start * 3, (range.start + range.length) * 3);
+          stagingVel.fill(NaN, range.start * 3, (range.start + range.length) * 3);
+        }
+        settledWorkers.add(workerIndex);
+        pendingWorkers--;
+        if (pendingWorkers === 0) {
+          publishSnapshot(currentTickSimTime);
         }
       };
     });
@@ -119,13 +198,17 @@ export function usePropagation(
 
       // Back-pressure: only launch next tick if all workers from previous tick completed
       if (pendingWorkers <= 0) {
+        currentTickId += 1;
+        currentTickSimTime = simTimeRef.current;
         tickStartTime = performance.now();
+        settledWorkers.clear();
         pendingWorkers = effectiveWorkers;
 
         for (let w = 0; w < effectiveWorkers; w++) {
           workers[w].postMessage({
             type: "propagate",
-            simTime: simTimeRef.current,
+            simTime: currentTickSimTime,
+            tickId: currentTickId,
           });
         }
       }
@@ -139,7 +222,7 @@ export function usePropagation(
       cancelAnimationFrame(animFrameId);
       workers.forEach((w) => w.terminate());
     };
-  }, [tles, workerCount]);
+  }, [tles, workerCount, initialSimTimeMs]);
 
-  return { positionsRef, velocitiesRef, simTimeRef, latencyMs };
+  return { positionsRef, velocitiesRef, simTimeRef, snapshotSimTimeRef, latencyMs };
 }

@@ -19,6 +19,8 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -36,6 +38,19 @@ struct Satellite {
     TLE tle;
 };
 
+struct TleRecordVersion {
+    std::string line1;
+    std::string line2;
+    double epochJulianDate;
+};
+
+struct TleCatalogStats {
+    std::size_t totalRecords = 0;
+    std::size_t uniqueNoradIds = 0;
+    std::size_t exactDuplicatesRemoved = 0;
+    std::size_t alternateEpochsSkipped = 0;
+};
+
 struct Position {
     std::array<double, 3> xyz{};
     bool valid = false;
@@ -50,6 +65,8 @@ struct Collision {
     int a;
     int b;
     double distanceKm;
+    std::string satelliteIdA;
+    std::string satelliteIdB;
 };
 
 struct TimedRuns {
@@ -87,6 +104,31 @@ std::string trim(std::string value) {
     if (first == std::string::npos) return {};
     const auto last = value.find_last_not_of(" \t\r\n");
     return value.substr(first, last - first + 1);
+}
+
+bool validNoradId(const std::string& id) {
+    if (id.size() != 5) return false;
+    const bool alpha5 = id[0] >= 'A' && id[0] <= 'Z' &&
+        id[0] != 'I' && id[0] != 'O';
+    const std::size_t firstDigit = alpha5 ? 1 : 0;
+    if (!alpha5 && !(id[0] >= '0' && id[0] <= '9')) return false;
+    for (std::size_t index = firstDigit; index < id.size(); ++index) {
+        if (id[index] < '0' || id[index] > '9') return false;
+    }
+    return true;
+}
+
+bool validTleChecksum(const std::string& line) {
+    if (line.size() != 69 || line[68] < '0' || line[68] > '9') return false;
+    int sum = 0;
+    for (std::size_t index = 0; index < 68; ++index) {
+        if (line[index] >= '0' && line[index] <= '9') {
+            sum += line[index] - '0';
+        } else if (line[index] == '-') {
+            ++sum;
+        }
+    }
+    return sum % 10 == line[68] - '0';
 }
 
 std::string csvEscape(const std::string& value) {
@@ -149,11 +191,18 @@ double parseEpochJulianDate(const std::string& epoch) {
     const int parsed = std::sscanf(
         epoch.c_str(), "%4d-%2d-%2dT%2d:%2d:%lf%c",
         &year, &month, &day, &hour, &minute, &second, &trailing);
-    if (parsed < 6 || (parsed == 7 && trailing != 'Z') ||
-        month < 1 || month > 12 || day < 1 || day > 31 ||
+    if (parsed != 7 || trailing != 'Z' ||
+        month < 1 || month > 12 || day < 1 ||
         hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
         second < 0.0 || second >= 60.0) {
         throw std::runtime_error("Epoch must be an ISO-8601 UTC value such as 2026-12-01T00:00:00Z");
+    }
+    const bool leapYear = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    const std::array<int, 12> monthDays = {
+        31, leapYear ? 29 : 28, 31, 30, 31, 30,
+        31, 31, 30, 31, 30, 31};
+    if (day > monthDays[static_cast<std::size_t>(month - 1)]) {
+        throw std::runtime_error("Epoch contains an invalid calendar date");
     }
 
     const auto days = daysFromCivil(year, static_cast<unsigned>(month), static_cast<unsigned>(day));
@@ -162,11 +211,18 @@ double parseEpochJulianDate(const std::string& epoch) {
     return 2440587.5 + secondsSinceEpoch / 86400.0;
 }
 
-std::vector<Satellite> readTles(const std::string& path, int requestedCount) {
+std::vector<Satellite> readTles(
+    const std::string& path,
+    int requestedCount,
+    double targetJulianDate,
+    TleCatalogStats* catalogStats = nullptr) {
     std::ifstream input(path);
     if (!input) throw std::runtime_error("Could not open TLE input: " + path);
 
     std::vector<Satellite> satellites;
+    std::unordered_map<std::string, std::size_t> selectedIndexById;
+    std::unordered_map<std::string, std::vector<TleRecordVersion>> recordsById;
+    TleCatalogStats stats;
     std::string line;
     std::string name;
     while (std::getline(input, line)) {
@@ -176,6 +232,7 @@ std::vector<Satellite> readTles(const std::string& path, int requestedCount) {
             name = line.rfind("0 ", 0) == 0 ? trim(line.substr(2)) : line;
             continue;
         }
+        stats.totalRecords += 1;
 
         const std::string line1 = line;
         std::string line2;
@@ -187,24 +244,75 @@ std::vector<Satellite> readTles(const std::string& path, int requestedCount) {
             throw std::runtime_error("Malformed TLE record following line 1: " + line1);
         }
 
+        const std::string id1 = line1.size() >= 7 ? trim(line1.substr(2, 5)) : "";
+        const std::string id2 = line2.size() >= 7 ? trim(line2.substr(2, 5)) : "";
+        if (!validNoradId(id1) || id1 != id2) {
+            throw std::runtime_error("Missing or mismatched NORAD Catalog ID in TLE record: " + line1);
+        }
+        if (!validTleChecksum(line1) || !validTleChecksum(line2)) {
+            throw std::runtime_error("Invalid TLE checksum for NORAD Catalog ID " + id1);
+        }
+
         std::string mutableLine1 = line1;
         std::string mutableLine2 = line2;
-        mutableLine1.resize(69, ' ');
-        mutableLine2.resize(69, ' ');
+        TLE parsedTle;
+        parsedTle.parseLines(mutableLine1.data(), mutableLine2.data());
+        const double tleJulianDate = parsedTle.rec.jdsatepoch + parsedTle.rec.jdsatepochF;
+        if (!std::isfinite(tleJulianDate)) {
+            throw std::runtime_error("Invalid TLE epoch for NORAD Catalog ID " + id1);
+        }
+        auto& versions = recordsById[id1];
+        const auto exactDuplicate = std::find_if(
+            versions.begin(), versions.end(),
+            [&](const TleRecordVersion& record) {
+                return record.line1 == line1 && record.line2 == line2;
+            });
+        if (exactDuplicate != versions.end()) {
+            stats.exactDuplicatesRemoved += 1;
+            name.clear();
+            continue;
+        }
+        const auto conflictingEpoch = std::find_if(
+            versions.begin(), versions.end(),
+            [&](const TleRecordVersion& record) {
+                return std::abs(record.epochJulianDate - tleJulianDate) <= 1e-12;
+            });
+        if (conflictingEpoch != versions.end()) {
+            throw std::runtime_error(
+                "Conflicting TLE records share NORAD Catalog ID " + id1 + " at the same epoch");
+        }
+
         Satellite satellite;
-        satellite.name = name.empty() ? line1.substr(2, 5) : name;
-        satellite.id = trim(line2.substr(2, 5));
-        satellite.tle.parseLines(mutableLine1.data(), mutableLine2.data());
-        satellites.push_back(std::move(satellite));
+        satellite.id = id1;
+        satellite.name = name.empty() ? ("NORAD-" + id1) : name;
+        satellite.tle = parsedTle;
+
+        const auto selected = selectedIndexById.find(id1);
+        if (selected == selectedIndexById.end()) {
+            selectedIndexById.emplace(id1, satellites.size());
+            satellites.push_back(std::move(satellite));
+        } else {
+            stats.alternateEpochsSkipped += 1;
+            Satellite& current = satellites[selected->second];
+            const double currentEpoch =
+                current.tle.rec.jdsatepoch + current.tle.rec.jdsatepochF;
+            if (std::abs(tleJulianDate - targetJulianDate) <
+                std::abs(currentEpoch - targetJulianDate)) {
+                current = std::move(satellite);
+            }
+        }
+        versions.push_back({line1, line2, tleJulianDate});
         name.clear();
-        if (requestedCount > 0 && static_cast<int>(satellites.size()) >= requestedCount) break;
     }
 
-    if (requestedCount < 1 || static_cast<int>(satellites.size()) != requestedCount) {
+    stats.uniqueNoradIds = satellites.size();
+    if (catalogStats) *catalogStats = stats;
+    if (requestedCount < 1 || static_cast<int>(satellites.size()) < requestedCount) {
         throw std::runtime_error(
-            "Requested " + std::to_string(requestedCount) + " satellites, but only found " +
-            std::to_string(satellites.size()) + " valid TLE records");
+            "Requested " + std::to_string(requestedCount) + " unique satellites, but only found " +
+            std::to_string(satellites.size()) + " unique valid TLE records");
     }
+    satellites.resize(static_cast<std::size_t>(requestedCount));
     return satellites;
 }
 
@@ -326,17 +434,46 @@ bool collisionForPair(
     int a,
     int b,
     double thresholdSquared,
-    Collision& result) {
-    const auto& first = positions[static_cast<std::size_t>(a)];
-    const auto& second = positions[static_cast<std::size_t>(b)];
+    Collision& result,
+    const std::vector<std::string>* satIds = nullptr) {
+    if (a == b || a < 0 || b < 0) return false;
+    if (static_cast<std::size_t>(a) >= positions.size() ||
+        static_cast<std::size_t>(b) >= positions.size()) {
+        return false;
+    }
+    if (satIds) {
+        if (static_cast<std::size_t>(a) >= satIds->size() ||
+            static_cast<std::size_t>(b) >= satIds->size() ||
+            (*satIds)[static_cast<std::size_t>(a)].empty() ||
+            (*satIds)[static_cast<std::size_t>(b)].empty() ||
+            (*satIds)[static_cast<std::size_t>(a)] == (*satIds)[static_cast<std::size_t>(b)]) {
+            return false;
+        }
+        if ((*satIds)[static_cast<std::size_t>(a)] >
+            (*satIds)[static_cast<std::size_t>(b)]) {
+            std::swap(a, b);
+        }
+    } else if (a > b) {
+        std::swap(a, b);
+    }
+    const auto idxA = static_cast<std::size_t>(a);
+    const auto idxB = static_cast<std::size_t>(b);
+    const auto& first = positions[idxA];
+    const auto& second = positions[idxB];
     if (!first.valid || !second.valid) return false;
+    if (!std::isfinite(first.xyz[0]) || !std::isfinite(first.xyz[1]) || !std::isfinite(first.xyz[2]) ||
+        !std::isfinite(second.xyz[0]) || !std::isfinite(second.xyz[1]) || !std::isfinite(second.xyz[2])) {
+        return false;
+    }
     double distanceSquared = 0.0;
     for (int axis = 0; axis < 3; ++axis) {
         const double difference = first.xyz[axis] - second.xyz[axis];
         distanceSquared += difference * difference;
     }
-    if (distanceSquared >= thresholdSquared) return false;
-    result = {a, b, std::sqrt(distanceSquared)};
+    if (!std::isfinite(distanceSquared) || distanceSquared > thresholdSquared) return false;
+    const std::string idA = satIds ? (*satIds)[idxA] : std::to_string(a);
+    const std::string idB = satIds ? (*satIds)[idxB] : std::to_string(b);
+    result = {a, b, std::sqrt(distanceSquared), idA, idB};
     return true;
 }
 
@@ -347,8 +484,30 @@ std::vector<Collision> collide(
     bool parallel,
     int threadCount,
     double* elapsedMs,
-    std::size_t* candidatesChecked = nullptr) {
+    std::size_t* candidatesChecked = nullptr,
+    const std::vector<std::string>* satIds = nullptr) {
     const auto start = std::chrono::steady_clock::now();
+    if (!std::isfinite(thresholdKm) || thresholdKm <= 0.0 || positions.size() < 2) {
+        if (candidatesChecked) *candidatesChecked = 0;
+        if (elapsedMs) {
+            const auto end = std::chrono::steady_clock::now();
+            *elapsedMs = std::chrono::duration<double, std::milli>(end - start).count();
+        }
+        return {};
+    }
+    if (satIds) {
+        if (satIds->size() < positions.size()) {
+            throw std::invalid_argument("Satellite ID list does not cover every position");
+        }
+        std::unordered_set<std::string> uniqueIds;
+        for (std::size_t index = 0; index < positions.size(); ++index) {
+            if ((*satIds)[index].empty() || !uniqueIds.insert((*satIds)[index]).second) {
+                throw std::invalid_argument(
+                    "Satellite IDs must be present and unique before collision screening");
+            }
+        }
+    }
+
     std::vector<PairIndex> candidates;
     if (algorithm == "spatial_grid") candidates = gridCandidates(positions, thresholdKm);
     if (candidatesChecked) {
@@ -373,7 +532,7 @@ std::vector<Collision> collide(
                     for (long long b = a + 1; b < count; ++b) {
                         Collision collision{};
                         if (collisionForPair(positions, static_cast<int>(a), static_cast<int>(b),
-                                             thresholdSquared, collision)) {
+                                             thresholdSquared, collision, satIds)) {
                             output.push_back(collision);
                         }
                     }
@@ -383,7 +542,7 @@ std::vector<Collision> collide(
                 for (long long index = 0; index < static_cast<long long>(candidates.size()); ++index) {
                     const auto pair = candidates[static_cast<std::size_t>(index)];
                     Collision collision{};
-                    if (collisionForPair(positions, pair.a, pair.b, thresholdSquared, collision)) {
+                    if (collisionForPair(positions, pair.a, pair.b, thresholdSquared, collision, satIds)) {
                         output.push_back(collision);
                     }
                 }
@@ -396,7 +555,7 @@ std::vector<Collision> collide(
                 for (long long b = a + 1; b < count; ++b) {
                     Collision collision{};
                     if (collisionForPair(positions, static_cast<int>(a), static_cast<int>(b),
-                                         thresholdSquared, collision)) {
+                                         thresholdSquared, collision, satIds)) {
                         output.push_back(collision);
                     }
                 }
@@ -404,7 +563,7 @@ std::vector<Collision> collide(
         } else {
             for (const auto& pair : candidates) {
                 Collision collision{};
-                if (collisionForPair(positions, pair.a, pair.b, thresholdSquared, collision)) {
+                if (collisionForPair(positions, pair.a, pair.b, thresholdSquared, collision, satIds)) {
                     output.push_back(collision);
                 }
             }
@@ -416,8 +575,17 @@ std::vector<Collision> collide(
         result.insert(result.end(), local.begin(), local.end());
     }
     std::sort(result.begin(), result.end(), [](const Collision& left, const Collision& right) {
-        return left.a != right.a ? left.a < right.a : left.b < right.b;
+        if (left.satelliteIdA != right.satelliteIdA) {
+            return left.satelliteIdA < right.satelliteIdA;
+        }
+        return left.satelliteIdB < right.satelliteIdB;
     });
+    result.erase(
+        std::unique(result.begin(), result.end(), [](const Collision& left, const Collision& right) {
+            return left.satelliteIdA == right.satelliteIdA &&
+                   left.satelliteIdB == right.satelliteIdB;
+        }),
+        result.end());
     const auto end = std::chrono::steady_clock::now();
     *elapsedMs = std::chrono::duration<double, std::milli>(end - start).count();
     return result;
@@ -467,7 +635,9 @@ bool sameCollisions(
     double toleranceKm) {
     if (left.size() != right.size()) return false;
     for (std::size_t index = 0; index < left.size(); ++index) {
-        if (left[index].a != right[index].a || left[index].b != right[index].b ||
+        if (left[index].satelliteIdA != right[index].satelliteIdA ||
+            left[index].satelliteIdB != right[index].satelliteIdB ||
+            left[index].a != right[index].a || left[index].b != right[index].b ||
             std::abs(left[index].distanceKm - right[index].distanceKm) > toleranceKm) {
             return false;
         }
@@ -646,7 +816,8 @@ Options parseOptions(int argc, char** argv) {
         throw std::runtime_error("--tle, --epoch, and --js-reference are required");
     }
     if (options.count < 1 || options.threads < 1 || options.repetitions < 5 ||
-        options.thresholdKm <= 0.0 || options.toleranceKm <= 0.0) {
+        !std::isfinite(options.thresholdKm) || options.thresholdKm <= 0.0 ||
+        !std::isfinite(options.toleranceKm) || options.toleranceKm <= 0.0) {
         throw std::runtime_error("Count, threads, and tolerance must be positive; repetitions must be at least 5");
     }
     if (options.threads > omp_get_num_procs()) {
@@ -657,7 +828,18 @@ Options parseOptions(int argc, char** argv) {
 
 void runBenchmark(const Options& options) {
     const double epochJulian = parseEpochJulianDate(options.epoch);
-    const auto satellites = readTles(options.tlePath, options.count);
+    TleCatalogStats catalogStats;
+    const auto satellites =
+        readTles(options.tlePath, options.count, epochJulian, &catalogStats);
+    std::cout << "TLE catalog: " << catalogStats.uniqueNoradIds
+              << " unique NORAD IDs from " << catalogStats.totalRecords
+              << " records; removed " << catalogStats.exactDuplicatesRemoved
+              << " exact duplicates and selected among "
+              << catalogStats.alternateEpochsSkipped
+              << " alternate epochs nearest " << options.epoch << '\n';
+    std::vector<std::string> satelliteIds;
+    satelliteIds.reserve(satellites.size());
+    for (const auto& satellite : satellites) satelliteIds.push_back(satellite.id);
     const auto referenceProbe = timedPropagation(
         satellites, epochJulian, false, 1, [](double) {}).first;
     const auto jsReference =
@@ -710,10 +892,12 @@ void runBenchmark(const Options& options) {
             }
             double bruteElapsed = 0.0;
             const auto bruteReference =
-                collide(sequentialPositions, options.thresholdKm, "brute_force", false, 1, &bruteElapsed);
+                collide(sequentialPositions, options.thresholdKm, "brute_force", false, 1,
+                        &bruteElapsed, nullptr, &satelliteIds);
             double gridElapsed = 0.0;
             const auto gridReference =
-                collide(sequentialPositions, options.thresholdKm, "spatial_grid", false, 1, &gridElapsed);
+                collide(sequentialPositions, options.thresholdKm, "spatial_grid", false, 1,
+                        &gridElapsed, nullptr, &satelliteIds);
             if (!sameCollisions(bruteReference, gridReference, 1e-9)) {
                 throw std::runtime_error("Spatial-grid results do not match brute-force results");
             }
@@ -721,26 +905,27 @@ void runBenchmark(const Options& options) {
 
         double probeElapsed = 0.0;
         auto sequentialProbe = collide(sequentialPositions, options.thresholdKm, options.algorithm,
-                                       false, 1, &probeElapsed);
+                                       false, 1, &probeElapsed, nullptr, &satelliteIds);
         CollisionRuns sequential;
         if (options.implementation == "openmp") {
             double openmpProbeElapsed = 0.0;
             const auto openmpProbe =
                 collide(sequentialPositions, options.thresholdKm, options.algorithm,
-                        true, options.threads, &openmpProbeElapsed);
+                        true, options.threads, &openmpProbeElapsed, nullptr, &satelliteIds);
             if (!sameCollisions(sequentialProbe, openmpProbe, 1e-9)) {
                 throw std::runtime_error("OpenMP collision results do not match sequential results");
             }
         }
 
         sequential = measureCollisions(options.repetitions, [&](double* elapsed) {
-            return collide(sequentialPositions, options.thresholdKm, options.algorithm, false, 1, elapsed);
+            return collide(sequentialPositions, options.thresholdKm, options.algorithm, false, 1,
+                           elapsed, nullptr, &satelliteIds);
         });
         CollisionRuns parallel;
         if (options.implementation == "openmp") {
             parallel = measureCollisions(options.repetitions, [&](double* elapsed) {
                 return collide(sequentialPositions, options.thresholdKm, options.algorithm,
-                               true, options.threads, elapsed);
+                               true, options.threads, elapsed, nullptr, &satelliteIds);
             });
             if (!sameCollisions(sequential.output, parallel.output, 1e-9)) {
                 throw std::runtime_error("Timed OpenMP collisions differ from sequential collisions");
@@ -769,15 +954,17 @@ void runCollisionSelfTests() {
         {{invalid, invalid, invalid}, false},
     };
     const int threads = std::max(1, std::min(4, omp_get_num_procs()));
+    const std::vector<std::string> satelliteIds = {
+        "10001", "10002", "10003", "10004", "10005"};
     double elapsedMs = 0.0;
     const auto bruteSequential =
-        collide(positions, 2.0, "brute_force", false, 1, &elapsedMs);
+        collide(positions, 2.0, "brute_force", false, 1, &elapsedMs, nullptr, &satelliteIds);
     const auto gridSequential =
-        collide(positions, 2.0, "spatial_grid", false, 1, &elapsedMs);
+        collide(positions, 2.0, "spatial_grid", false, 1, &elapsedMs, nullptr, &satelliteIds);
     const auto bruteParallel =
-        collide(positions, 2.0, "brute_force", true, threads, &elapsedMs);
+        collide(positions, 2.0, "brute_force", true, threads, &elapsedMs, nullptr, &satelliteIds);
     const auto gridParallel =
-        collide(positions, 2.0, "spatial_grid", true, threads, &elapsedMs);
+        collide(positions, 2.0, "spatial_grid", true, threads, &elapsedMs, nullptr, &satelliteIds);
 
     if (bruteSequential.size() != 3 ||
         !sameCollisions(bruteSequential, gridSequential, 1e-12) ||
@@ -785,7 +972,42 @@ void runCollisionSelfTests() {
         !sameCollisions(bruteSequential, gridParallel, 1e-12)) {
         throw std::runtime_error("Native collision self-test failed");
     }
-    std::cout << "PASS: unique-pair, invalid-position, spatial-grid, and OpenMP parity tests\n";
+    auto mismatchedIdentity = bruteSequential;
+    mismatchedIdentity.front().satelliteIdA = "99999";
+    if (sameCollisions(bruteSequential, mismatchedIdentity, 1e-12)) {
+        throw std::runtime_error("Collision parity accepted a mismatched NORAD ID");
+    }
+
+    // Test self-comparison & identical NORAD ID rejection & reversed pair canonicalization
+    Collision c{};
+    if (collisionForPair(positions, 0, 0, 4.0, c)) {
+        throw std::runtime_error("Self-comparison test failed");
+    }
+    if (!collisionForPair(positions, 2, 0, 4.0, c) || c.a != 0 || c.b != 2) {
+        throw std::runtime_error("Reversed pair canonicalization test failed");
+    }
+    const std::vector<std::string> reverseCatalogIds = {
+        "10002", "10001", "10003", "10004", "10005"};
+    if (!collisionForPair(positions, 0, 1, 4.0, c, &reverseCatalogIds) ||
+        c.a != 1 || c.b != 0 || c.satelliteIdA != "10001" ||
+        c.satelliteIdB != "10002") {
+        throw std::runtime_error("NORAD-ID pair canonicalization test failed");
+    }
+    const std::vector<std::string> dupIds = {"10001", "10001", "10002", "10003", "10004"};
+    if (collisionForPair(positions, 0, 1, 4.0, c, &dupIds)) {
+        throw std::runtime_error("Identical NORAD ID rejection test failed");
+    }
+    bool duplicateCatalogRejected = false;
+    try {
+        collide(positions, 2.0, "spatial_grid", true, threads, &elapsedMs, nullptr, &dupIds);
+    } catch (const std::invalid_argument&) {
+        duplicateCatalogRejected = true;
+    }
+    if (!duplicateCatalogRejected) {
+        throw std::runtime_error("Duplicate NORAD IDs were accepted by collision screening");
+    }
+
+    std::cout << "PASS: unique-pair, self-check, identical-ID, reversed-pair, invalid-position, spatial-grid, and OpenMP parity tests\n";
 }
 
 }  // namespace

@@ -11,15 +11,23 @@ self.onmessage = function (e) {
   if (data.type === 'PROCESS_CHUNK') {
     const {
       chunkId,
-      candidatePairs, // Uint32Array or regular array [a0, b0, a1, b1, ...]
-      positionsBuffer, // ArrayBuffer or SharedArrayBuffer
-      velocitiesBuffer, // ArrayBuffer or SharedArrayBuffer or null
+      candidatePairs,
+      positionsBuffer,
+      velocitiesBuffer,
       thresholdKm,
       defaultRadiusKm,
-      coordOffsetKm,
       maxTimeHorizonSec,
-      riskConfig
+      riskThresholds = {},
+      satIds = null,
+      timestamps = null
     } = data;
+
+    const criticalKm = Number.isFinite(riskThresholds.criticalKm)
+      ? Math.max(0, riskThresholds.criticalKm)
+      : 10.0;
+    const warningKm = Number.isFinite(riskThresholds.warningKm)
+      ? Math.max(criticalKm, riskThresholds.warningKm)
+      : 50.0;
 
     const positions = new Float32Array(positionsBuffer);
     const velocities = velocitiesBuffer ? new Float32Array(velocitiesBuffer) : null;
@@ -30,11 +38,30 @@ self.onmessage = function (e) {
     const events = [];
 
     for (let p = 0; p < pairCount; p++) {
-      const a = pairs[p * 2];
-      const b = pairs[p * 2 + 1];
+      const rawA = pairs[p * 2];
+      const rawB = pairs[p * 2 + 1];
+      if (rawA === rawB) continue;
+
+      let a = rawA;
+      let b = rawB;
+      if (satIds) {
+        if (!satIds[a] || !satIds[b] || satIds[a] === satIds[b]) continue;
+        if (satIds[a] > satIds[b]) {
+          [a, b] = [b, a];
+        }
+      } else if (a > b) {
+        [a, b] = [b, a];
+      }
+      if (
+        timestamps &&
+        (!Number.isFinite(timestamps[a]) || !Number.isFinite(timestamps[b]) || timestamps[a] !== timestamps[b])
+      ) {
+        continue;
+      }
 
       const oA = a * 3;
       const oB = b * 3;
+      if (oB + 2 >= positions.length) continue;
 
       const rxA = positions[oA];
       const ryA = positions[oA + 1];
@@ -56,7 +83,7 @@ self.onmessage = function (e) {
       const dz = rzB - rzA;
       const distSq = dx * dx + dy * dy + dz * dz;
 
-      if (distSq > thresholdSq) {
+      if (!Number.isFinite(distSq) || distSq > thresholdSq) {
         continue;
       }
 
@@ -66,8 +93,9 @@ self.onmessage = function (e) {
       let relSpeed = 0;
       let tca = 0;
       let minDistance = distance;
+      let predictionAvailable = false;
 
-      if (velocities && velocities.length >= Math.max(oA, oB) + 3) {
+      if (velocities && velocities.length >= oB + 3) {
         const vxA = velocities[oA];
         const vyA = velocities[oA + 1];
         const vzA = velocities[oA + 2];
@@ -80,6 +108,7 @@ self.onmessage = function (e) {
           Number.isFinite(vxA) && Number.isFinite(vyA) && Number.isFinite(vzA) &&
           Number.isFinite(vxB) && Number.isFinite(vyB) && Number.isFinite(vzB)
         ) {
+          predictionAvailable = true;
           const vx = vxB - vxA;
           const vy = vyB - vyA;
           const vz = vzB - vzA;
@@ -97,37 +126,28 @@ self.onmessage = function (e) {
               const minDy = dy + vy * tca;
               const minDz = dz + vz * tca;
               minDistance = Math.sqrt(minDx * minDx + minDy * minDy + minDz * minDz);
-            } else if (rawTca <= 0) {
-              tca = 0;
-              minDistance = distance;
             }
           }
         }
       }
 
-      // Risk classification
       let riskLevel = 'low';
-      if (
-        isDirectCollision ||
-        distance <= riskConfig.high.maxDistanceKm ||
-        minDistance <= riskConfig.high.maxClosestApproachDistKm ||
-        (relSpeed >= riskConfig.high.highSpeedThresholdKmS && distance <= riskConfig.high.highSpeedDistanceKm)
-      ) {
+      if (distance <= criticalKm) {
         riskLevel = 'high';
-      } else if (
-        distance <= riskConfig.medium.maxDistanceKm ||
-        minDistance <= riskConfig.medium.maxClosestApproachDistKm
-      ) {
+      } else if (distance <= warningKm) {
         riskLevel = 'medium';
       }
 
       events.push({
         objectA: a,
         objectB: b,
+        satelliteIdA: satIds ? satIds[a] : null,
+        satelliteIdB: satIds ? satIds[b] : null,
         distance,
         closestApproachDistance: minDistance,
         timeOfClosestApproach: tca,
         relativeSpeed: relSpeed,
+        predictionAvailable,
         riskLevel,
         isDirectCollision
       });

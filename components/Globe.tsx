@@ -6,6 +6,7 @@ import { OrbitControls, Stars, useTexture } from "@react-three/drei";
 import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
 import * as THREE from "three";
 import { gstime } from "../lib/satellite";
+import type { Tle } from "../lib/types";
 import { RotateCcw, Pause, Play } from "lucide-react";
 
 export interface CollisionEventVisual {
@@ -21,8 +22,10 @@ export interface CollisionEventVisual {
 export interface GlobeProps {
   positionsRef: React.MutableRefObject<Float32Array>;
   simTimeRef: React.MutableRefObject<number>;
+  snapshotSimTimeRef?: React.MutableRefObject<number>;
   count: number;
   pair: [number, number] | null;
+  tles?: Tle[];
   collisionEvents?: CollisionEventVisual[];
   focusedObject?: number | null;
 }
@@ -167,8 +170,14 @@ function CameraFocusController({
           const sx = x * SCALE, sy = z * SCALE, sz = -y * SCALE;
           targetVec.current.set(sx, sy, sz);
           isFocusing.current = true;
+        } else {
+          isFocusing.current = false;
         }
+      } else {
+        isFocusing.current = false;
       }
+    } else {
+      isFocusing.current = false;
     }
 
     if (isFocusing.current) {
@@ -202,11 +211,25 @@ function SatelliteFleet({
   pair: [number, number] | null;
   collisionEvents?: CollisionEventVisual[];
 }) {
-  const pointsRef  = useRef<THREE.Points>(null);
+  const pointsRef = useRef<THREE.Points>(null);
   const markerARef = useRef<THREE.Mesh>(null);
-  const markerBRef = useRef<THREE.Mesh>(null);
-  const lineRef    = useRef<THREE.Line>(null);
+  const markerBRef = useRef<THREE.Group>(null);
+  const lineRef = useRef<THREE.Line>(null);
   const multiLinesRef = useRef<THREE.LineSegments>(null);
+
+  const selectedLineObj = useMemo(
+    () =>
+      new THREE.Line(
+        new THREE.BufferGeometry(),
+        new THREE.LineBasicMaterial({
+          color: "#ef4444",
+          linewidth: 2,
+          transparent: true,
+          opacity: 0.95,
+        })
+      ),
+    []
+  );
 
   const sceneBuffer = useMemo(() => new Float32Array(count * 3), [count]);
 
@@ -226,27 +249,28 @@ function SatelliteFleet({
 
     let posA: [number, number, number] | null = null;
     let posB: [number, number, number] | null = null;
+    let validPointCount = 0;
 
     for (let i = 0; i < n; i++) {
       const o = i * 3;
       const x = src[o], y = src[o + 1], z = src[o + 2];
 
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
-        dst[o] = dst[o + 1] = dst[o + 2] = 0;
-      } else {
-        const sx = x * SCALE, sy = z * SCALE, sz = -y * SCALE;
-        dst[o] = sx; dst[o + 1] = sy; dst[o + 2] = sz;
-        if (pair) {
-          if (i === pair[0]) posA = [sx, sy, sz];
-          if (i === pair[1]) posB = [sx, sy, sz];
-        }
+        continue;
+      }
+
+      const sx = x * SCALE, sy = z * SCALE, sz = -y * SCALE;
+      const pointOffset = validPointCount * 3;
+      dst[pointOffset] = sx;
+      dst[pointOffset + 1] = sy;
+      dst[pointOffset + 2] = sz;
+      validPointCount += 1;
+      if (pair) {
+        if (i === pair[0]) posA = [sx, sy, sz];
+        if (i === pair[1]) posB = [sx, sy, sz];
       }
     }
-
-    for (let i = n; i < count; i++) {
-      const o = i * 3;
-      dst[o] = dst[o + 1] = dst[o + 2] = 0;
-    }
+    pointsRef.current.geometry.setDrawRange(0, validPointCount);
     posAttr.needsUpdate = true;
 
     if (markerARef.current) {
@@ -292,7 +316,16 @@ function SatelliteFleet({
         const oA = ev.objectA * 3;
         const oB = ev.objectB * 3;
 
-        if (oA + 2 < src.length && oB + 2 < src.length) {
+        if (
+          oA + 2 < src.length &&
+          oB + 2 < src.length &&
+          Number.isFinite(src[oA]) &&
+          Number.isFinite(src[oA + 1]) &&
+          Number.isFinite(src[oA + 2]) &&
+          Number.isFinite(src[oB]) &&
+          Number.isFinite(src[oB + 1]) &&
+          Number.isFinite(src[oB + 2])
+        ) {
           const xA = src[oA] * SCALE, yA = src[oA + 2] * SCALE, zA = -src[oA + 1] * SCALE;
           const xB = src[oB] * SCALE, yB = src[oB + 2] * SCALE, zB = -src[oB + 1] * SCALE;
 
@@ -318,6 +351,8 @@ function SatelliteFleet({
       geom.attributes.position.needsUpdate = true;
       geom.attributes.color.needsUpdate = true;
       multiLinesRef.current.visible = validSegments > 0;
+    } else if (multiLinesRef.current) {
+      multiLinesRef.current.visible = false;
     }
   });
 
@@ -338,33 +373,26 @@ function SatelliteFleet({
         />
       </points>
 
-      {/* Primary Target Marker A */}
+      {/* Primary Target Marker A (Solid Cyan Core) */}
       <mesh ref={markerARef} visible={false}>
-        <sphereGeometry args={[0.26, 16, 16]} />
+        <sphereGeometry args={[0.16, 16, 16]} />
         <meshBasicMaterial color={markerAColor} />
       </mesh>
 
-      {/* Primary Target Marker B */}
-      <mesh ref={markerBRef} visible={false}>
-        <sphereGeometry args={[0.26, 16, 16]} />
-        <meshBasicMaterial color="#ef4444" />
-      </mesh>
+      {/* Primary Target Marker B (Outer Wireframe Halo + Core so overlapping pairs stay distinguishable) */}
+      <group ref={markerBRef} visible={false}>
+        <mesh>
+          <sphereGeometry args={[0.28, 12, 12]} />
+          <meshBasicMaterial color="#ef4444" wireframe transparent opacity={0.95} />
+        </mesh>
+        <mesh>
+          <sphereGeometry args={[0.1, 12, 12]} />
+          <meshBasicMaterial color="#fb7185" />
+        </mesh>
+      </group>
 
       {/* Selected Pair Conjunction Link Line */}
-      <primitive
-        object={
-          new THREE.Line(
-            new THREE.BufferGeometry(),
-            new THREE.LineBasicMaterial({
-              color: "#ef4444",
-              linewidth: 2,
-              transparent: true,
-              opacity: 0.95,
-            })
-          )
-        }
-        ref={lineRef}
-      />
+      <primitive object={selectedLineObj} ref={lineRef} />
 
       {/* Multi-Pair Risk Colored Conjunction Segments */}
       <lineSegments ref={multiLinesRef} visible={false}>
@@ -384,13 +412,51 @@ function SatelliteFleet({
 export default function Globe({
   positionsRef,
   simTimeRef,
+  snapshotSimTimeRef,
   count,
   pair,
+  tles = [],
   collisionEvents = [],
   focusedObject = null,
 }: GlobeProps) {
   const [isPaused, setIsPaused] = useState(false);
+  const [pairTelemetry, setPairTelemetry] = useState<{
+    distKm: number | null;
+    simTimeIso: string | null;
+  }>({ distKm: null, simTimeIso: null });
   const controlsRef = useRef<OrbitControlsImpl>(null);
+
+  React.useEffect(() => {
+    if (!pair) {
+      setPairTelemetry({ distKm: null, simTimeIso: null });
+      return;
+    }
+    const updateTelemetry = () => {
+      const src = positionsRef.current;
+      const oA = pair[0] * 3;
+      const oB = pair[1] * 3;
+      let distKm: number | null = null;
+      if (src && oA + 2 < src.length && oB + 2 < src.length) {
+        const xA = src[oA], yA = src[oA + 1], zA = src[oA + 2];
+        const xB = src[oB], yB = src[oB + 1], zB = src[oB + 2];
+        if (
+          Number.isFinite(xA) && Number.isFinite(yA) && Number.isFinite(zA) &&
+          Number.isFinite(xB) && Number.isFinite(yB) && Number.isFinite(zB)
+        ) {
+          const dx = xA - xB;
+          const dy = yA - yB;
+          const dz = zA - zB;
+          distKm = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        }
+      }
+      const ts = snapshotSimTimeRef?.current ?? 0;
+      const simTimeIso = ts > 0 ? new Date(ts).toISOString().replace(".000Z", "Z") : null;
+      setPairTelemetry({ distKm, simTimeIso });
+    };
+    updateTelemetry();
+    const timer = window.setInterval(updateTelemetry, 250);
+    return () => window.clearInterval(timer);
+  }, [pair, positionsRef, simTimeRef, snapshotSimTimeRef]);
 
   /* Reset camera position & OrbitControls target */
   const handleResetCamera = () => {
@@ -485,7 +551,7 @@ export default function Globe({
           style={{ backgroundColor: "var(--accent)" }}
           className="h-1.5 w-1.5 rounded-full animate-pulse"
         />
-        ECI FRAME · GST ROTATION ACTIVE
+        TEME POSITIONS · GST EARTH ORIENTATION
       </div>
 
       {/* ── Bottom-Right Scale/Interaction HUD ── */}
@@ -548,8 +614,21 @@ export default function Globe({
 
       {/* ── Top-Right Target Conjunction Alert ── */}
       {pair && (
-        <div className="absolute top-3 right-3 flex items-center gap-2 px-2.5 py-1 rounded-md bg-rose-950/85 backdrop-blur-md border border-rose-500/40 text-[11px] font-mono text-rose-300 animate-pulse pointer-events-none select-none">
-          TARGET PAIR HIGHLIGHTED: SAT [{pair[0]}] ↔ [{pair[1]}]
+        <div className="absolute top-3 right-3 max-w-xs rounded-md bg-rose-950/90 backdrop-blur-md border border-rose-500/40 px-3 py-1.5 text-[11px] font-mono text-rose-200 pointer-events-none select-none space-y-0.5">
+          <div className="flex items-center gap-1.5 font-semibold text-rose-300">
+            <span className="h-1.5 w-1.5 rounded-full bg-rose-400 animate-pulse" />
+            <span>
+              {tles[pair[0]]?.name || `SAT #${pair[0]}`} ({tles[pair[0]]?.noradId || pair[0]}) ↔{" "}
+              {tles[pair[1]]?.name || `SAT #${pair[1]}`} ({tles[pair[1]]?.noradId || pair[1]})
+            </span>
+          </div>
+          <div className="text-[10px] text-rose-200/90">
+            Current proximity:{" "}
+            <span className="font-bold text-white">
+              {pairTelemetry.distKm !== null ? `${pairTelemetry.distKm.toFixed(3)} km` : "—"}
+            </span>
+            {pairTelemetry.simTimeIso ? ` · ${pairTelemetry.simTimeIso}` : ""}
+          </div>
         </div>
       )}
     </div>

@@ -1,5 +1,5 @@
 import { COLLISION_CONFIG } from './config.js';
-import { testPair } from './narrowPhase.js';
+import { testPair, validateSatelliteIds } from './narrowPhase.js';
 
 /**
  * Verification Engine
@@ -25,17 +25,30 @@ export function runBruteForceVerification(
   positions,
   velocities = null,
   count = Math.floor(positions.length / 3),
-  thresholdKm = COLLISION_CONFIG.maxDistanceThresholdKm
+  thresholdKm = COLLISION_CONFIG.maxDistanceThresholdKm,
+  options = {}
 ) {
   const t0 = performance.now();
+  if (!Number.isFinite(thresholdKm) || thresholdKm <= 0) {
+    throw new RangeError('Screening threshold must be a finite positive distance in km');
+  }
   const n = Math.min(count, Math.floor(positions.length / 3));
+  validateSatelliteIds(options?.satIds, n);
   const events = [];
   let pairsChecked = 0;
 
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {
       pairsChecked++;
-      const result = testPair(i, j, positions, velocities, thresholdKm);
+      const result = testPair(
+        i,
+        j,
+        positions,
+        velocities,
+        thresholdKm,
+        COLLISION_CONFIG.defaultObjectRadiusKm,
+        options
+      );
       if (result !== null) {
         events.push(result);
       }
@@ -44,7 +57,20 @@ export function runBruteForceVerification(
 
   const t1 = performance.now();
 
-  events.sort((e1, e2) => (e1.objectA !== e2.objectA ? e1.objectA - e2.objectA : e1.objectB - e2.objectB));
+  events.sort((left, right) => {
+    if (left.satelliteIdA && right.satelliteIdA) {
+      if (left.satelliteIdA !== right.satelliteIdA) {
+        return left.satelliteIdA < right.satelliteIdA ? -1 : 1;
+      }
+      if (left.satelliteIdB !== right.satelliteIdB) {
+        return left.satelliteIdB < right.satelliteIdB ? -1 : 1;
+      }
+      return 0;
+    }
+    return left.objectA !== right.objectA
+      ? left.objectA - right.objectA
+      : left.objectB - right.objectB;
+  });
 
   return {
     events,
@@ -104,6 +130,19 @@ export function compareCollisionResults(listA, listB, toleranceKm = 1e-4) {
       };
     }
 
+    if (
+      a.satelliteIdA !== b.satelliteIdA ||
+      a.satelliteIdB !== b.satelliteIdB
+    ) {
+      return {
+        matches: false,
+        countA: listA.length,
+        countB: listB.length,
+        mismatchIndex: i,
+        message: `Satellite ID mismatch at pair (${a.objectA}, ${a.objectB})`
+      };
+    }
+
     if (Math.abs(a.distance - b.distance) > toleranceKm) {
       return {
         matches: false,
@@ -121,6 +160,21 @@ export function compareCollisionResults(listA, listB, toleranceKm = 1e-4) {
         countB: listB.length,
         mismatchIndex: i,
         message: `Risk level mismatch at pair (${a.objectA}, ${a.objectB}): ${a.riskLevel} vs ${b.riskLevel}`
+      };
+    }
+
+    if (
+      a.predictionAvailable !== b.predictionAvailable ||
+      Math.abs(a.closestApproachDistance - b.closestApproachDistance) > toleranceKm ||
+      Math.abs(a.timeOfClosestApproach - b.timeOfClosestApproach) > 1e-6 ||
+      Math.abs(a.relativeSpeed - b.relativeSpeed) > 1e-6
+    ) {
+      return {
+        matches: false,
+        countA: listA.length,
+        countB: listB.length,
+        mismatchIndex: i,
+        message: `Predicted-approach mismatch at pair (${a.objectA}, ${a.objectB})`
       };
     }
   }

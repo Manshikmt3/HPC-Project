@@ -1,5 +1,6 @@
-import { COLLISION_CONFIG } from './config.js';
+import { COLLISION_CONFIG, normalizeRiskThresholds } from './config.js';
 import { findBroadPhaseCandidates } from './broadPhase.js';
+import { runNarrowPhase, validateSatelliteIds } from './narrowPhase.js';
 
 /**
  * Parallel Collision Detection Worker Pool Manager
@@ -20,7 +21,12 @@ self.onmessage = function(e) {
   var thresholdKm = data.thresholdKm;
   var defaultRadiusKm = data.defaultRadiusKm;
   var maxTimeHorizonSec = data.maxTimeHorizonSec;
-  var risk = data.riskConfig;
+  var riskThresholds = data.riskThresholds || {};
+  var satIds = data.satIds || null;
+  var timestamps = data.timestamps || null;
+
+  var criticalKm = Number.isFinite(riskThresholds.criticalKm) ? Math.max(0, riskThresholds.criticalKm) : 10.0;
+  var warningKm = Number.isFinite(riskThresholds.warningKm) ? Math.max(criticalKm, riskThresholds.warningKm) : 50.0;
 
   var pairs = (candidatePairs instanceof Uint32Array) ? candidatePairs : new Uint32Array(candidatePairs);
   var pairCount = Math.floor(pairs.length / 2);
@@ -28,11 +34,29 @@ self.onmessage = function(e) {
   var events = [];
 
   for (var p = 0; p < pairCount; p++) {
-    var a = pairs[p * 2];
-    var b = pairs[p * 2 + 1];
+    var rawA = pairs[p * 2];
+    var rawB = pairs[p * 2 + 1];
+    if (rawA === rawB) continue;
+
+    var a = rawA;
+    var b = rawB;
+    if (satIds) {
+      if (!satIds[a] || !satIds[b] || satIds[a] === satIds[b]) continue;
+      if (satIds[a] > satIds[b]) {
+        var swap = a;
+        a = b;
+        b = swap;
+      }
+    } else if (a > b) {
+      var indexSwap = a;
+      a = b;
+      b = indexSwap;
+    }
+    if (timestamps && (!Number.isFinite(timestamps[a]) || !Number.isFinite(timestamps[b]) || timestamps[a] !== timestamps[b])) continue;
 
     var oA = a * 3;
     var oB = b * 3;
+    if (oB + 2 >= positions.length) continue;
 
     var rxA = positions[oA], ryA = positions[oA + 1], rzA = positions[oA + 2];
     var rxB = positions[oB], ryB = positions[oB + 1], rzB = positions[oB + 2];
@@ -47,20 +71,22 @@ self.onmessage = function(e) {
     var dz = rzB - rzA;
     var distSq = dx * dx + dy * dy + dz * dz;
 
-    if (distSq > thresholdSq) continue;
+    if (!Number.isFinite(distSq) || distSq > thresholdSq) continue;
 
     var distance = Math.sqrt(distSq);
     var isDirect = distance <= (defaultRadiusKm * 2);
     var relSpeed = 0;
     var tca = 0;
     var minDistance = distance;
+    var predictionAvailable = false;
 
-    if (velocities && velocities.length >= Math.max(oA, oB) + 3) {
+    if (velocities && velocities.length >= oB + 3) {
       var vxA = velocities[oA], vyA = velocities[oA + 1], vzA = velocities[oA + 2];
       var vxB = velocities[oB], vyB = velocities[oB + 1], vzB = velocities[oB + 2];
 
       if (Number.isFinite(vxA) && Number.isFinite(vyA) && Number.isFinite(vzA) &&
           Number.isFinite(vxB) && Number.isFinite(vyB) && Number.isFinite(vzB)) {
+        predictionAvailable = true;
         var vx = vxB - vxA;
         var vy = vyB - vyA;
         var vz = vzB - vzA;
@@ -82,22 +108,22 @@ self.onmessage = function(e) {
     }
 
     var riskLevel = 'low';
-    if (isDirect ||
-        distance <= risk.high.maxDistanceKm ||
-        minDistance <= risk.high.maxClosestApproachDistKm ||
-        (relSpeed >= risk.high.highSpeedThresholdKmS && distance <= risk.high.highSpeedDistanceKm)) {
+    if (distance <= criticalKm) {
       riskLevel = 'high';
-    } else if (distance <= risk.medium.maxDistanceKm || minDistance <= risk.medium.maxClosestApproachDistKm) {
+    } else if (distance <= warningKm) {
       riskLevel = 'medium';
     }
 
     events.push({
       objectA: a,
       objectB: b,
+      satelliteIdA: satIds ? satIds[a] : null,
+      satelliteIdB: satIds ? satIds[b] : null,
       distance: distance,
       closestApproachDistance: minDistance,
       timeOfClosestApproach: tca,
       relativeSpeed: relSpeed,
+      predictionAvailable: predictionAvailable,
       riskLevel: riskLevel,
       isDirectCollision: isDirect
     });
@@ -159,43 +185,76 @@ export class ParallelCollisionEngine {
 
   /**
    * Executes Parallel Collision Detection on positions and velocities.
-   * 
-   * @param {Float32Array} positions - Flat [x0, y0, z0, ...]
-   * @param {Float32Array|null} velocities - Flat [vx0, vy0, vz0, ...]
+   *
+   * @param {Float32Array} positions - Flat [x0, y0, z0, ...] in km
+   * @param {Float32Array|null} velocities - Flat [vx0, vy0, vz0, ...] in km/s
    * @param {number} count - Total object count
    * @param {number} thresholdKm - Distance threshold in km
-   * @returns {Promise<{
-   *   events: import('./narrowPhase.js').CollisionEvent[],
-   *   candidatePairsCount: number,
-   *   executionTimeMs: number,
-   *   workerCount: number,
-   *   mode: 'parallel',
-   *   usingSharedArrayBuffer: boolean
-   * }>}
+   * @param {{ satIds?: string[], timestamps?: number[], riskThresholds?: { criticalKm?: number, warningKm?: number } }} [options]
    */
   async run(
     positions,
     velocities = null,
     count = Math.floor(positions.length / 3),
-    thresholdKm = COLLISION_CONFIG.maxDistanceThresholdKm
+    thresholdKm = COLLISION_CONFIG.maxDistanceThresholdKm,
+    options = {}
   ) {
     const t0 = performance.now();
+    const riskThresholds = normalizeRiskThresholds(options?.riskThresholds);
+    if (!Number.isFinite(thresholdKm) || thresholdKm <= 0) {
+      throw new RangeError('Screening threshold must be a finite positive distance in km');
+    }
+    if (!Number.isInteger(count) || count < 0) {
+      throw new RangeError('Satellite count must be a non-negative integer');
+    }
+    validateSatelliteIds(options?.satIds, Math.min(count, Math.floor(positions.length / 3)));
 
-    // 1. Broad Phase: 3D Spatial Grid hashing (identical candidate generation as sequential)
+    if (count < 2) {
+      return {
+        events: [],
+        candidatePairsCount: 0,
+        executionTimeMs: performance.now() - t0,
+        workerCount: this.workerCount,
+        mode: 'parallel',
+        usingSharedArrayBuffer: this.isSharedArrayBufferSupported
+      };
+    }
+
+    // 1. Broad Phase: 3D Spatial Grid hashing with cell size matched to thresholdKm
+    const cellSize = Math.max(thresholdKm, 1e-6);
     const { pairs, candidateCount } = findBroadPhaseCandidates(
       positions,
       count,
-      COLLISION_CONFIG.gridCellSizeKm,
+      cellSize,
       COLLISION_CONFIG.coordOffsetKm
     );
 
-    if (candidateCount === 0 || this.workers.length === 0) {
+    if (candidateCount === 0) {
       const t1 = performance.now();
       return {
         events: [],
         candidatePairsCount: 0,
         executionTimeMs: t1 - t0,
         workerCount: this.workerCount,
+        mode: 'parallel',
+        usingSharedArrayBuffer: this.isSharedArrayBufferSupported
+      };
+    }
+
+    if (this.workers.length === 0) {
+      const events = runNarrowPhase(
+        pairs,
+        candidateCount,
+        positions,
+        velocities,
+        thresholdKm,
+        { ...options, riskThresholds }
+      );
+      return {
+        events,
+        candidatePairsCount: candidateCount,
+        executionTimeMs: performance.now() - t0,
+        workerCount: 0,
         mode: 'parallel',
         usingSharedArrayBuffer: this.isSharedArrayBufferSupported
       };
@@ -236,7 +295,6 @@ export class ParallelCollisionEngine {
     // 3. Shard candidate pairs evenly across active workers
     const activeWorkers = Math.min(this.workerCount, this.workers.length);
     const pairsPerWorker = Math.ceil(candidateCount / activeWorkers);
-
     const chunkPromises = [];
 
     for (let w = 0; w < activeWorkers; w++) {
@@ -252,10 +310,12 @@ export class ParallelCollisionEngine {
         const handler = (msgEvent) => {
           if (msgEvent.data && msgEvent.data.type === 'CHUNK_COMPLETE' && msgEvent.data.chunkId === w) {
             worker.removeEventListener('message', handler);
+            worker.removeEventListener('error', errHandler);
             resolve(msgEvent.data.events);
           }
         };
         const errHandler = (err) => {
+          worker.removeEventListener('message', handler);
           worker.removeEventListener('error', errHandler);
           reject(err);
         };
@@ -263,7 +323,6 @@ export class ParallelCollisionEngine {
         worker.addEventListener('message', handler);
         worker.addEventListener('error', errHandler);
 
-        // Send task to worker
         worker.postMessage({
           type: 'PROCESS_CHUNK',
           chunkId: w,
@@ -274,7 +333,9 @@ export class ParallelCollisionEngine {
           defaultRadiusKm: COLLISION_CONFIG.defaultObjectRadiusKm,
           coordOffsetKm: COLLISION_CONFIG.coordOffsetKm,
           maxTimeHorizonSec: COLLISION_CONFIG.maxTimeHorizonSec,
-          riskConfig: COLLISION_CONFIG.risk
+          riskThresholds,
+          satIds: options?.satIds || null,
+          timestamps: options?.timestamps || null
         });
       });
 
@@ -291,13 +352,34 @@ export class ParallelCollisionEngine {
       }
     }
 
-    // 5. Deterministic sort to guarantee 100% parity with sequential output
-    mergedEvents.sort((e1, e2) => (e1.objectA !== e2.objectA ? e1.objectA - e2.objectA : e1.objectB - e2.objectB));
+    // 5. Deterministic sort & deduplication to guarantee 100% parity with sequential output
+    const compareIdentity = (left, right) => {
+      if (left.satelliteIdA && right.satelliteIdA) {
+        if (left.satelliteIdA !== right.satelliteIdA) {
+          return left.satelliteIdA < right.satelliteIdA ? -1 : 1;
+        }
+        if (left.satelliteIdB !== right.satelliteIdB) {
+          return left.satelliteIdB < right.satelliteIdB ? -1 : 1;
+        }
+        return 0;
+      }
+      return left.objectA !== right.objectA
+        ? left.objectA - right.objectA
+        : left.objectB - right.objectB;
+    };
+    mergedEvents.sort(compareIdentity);
+    const uniqueEvents = [];
+    for (let i = 0; i < mergedEvents.length; i++) {
+      const curr = mergedEvents[i];
+      if (uniqueEvents.length === 0 || compareIdentity(uniqueEvents[uniqueEvents.length - 1], curr) !== 0) {
+        uniqueEvents.push(curr);
+      }
+    }
 
     const t1 = performance.now();
 
     return {
-      events: mergedEvents,
+      events: uniqueEvents,
       candidatePairsCount: candidateCount,
       executionTimeMs: t1 - t0,
       workerCount: activeWorkers,

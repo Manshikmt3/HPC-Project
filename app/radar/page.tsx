@@ -12,10 +12,15 @@ import {
   ShieldAlert,
   Zap,
 } from "lucide-react";
-import { Tle, Conjunction } from "@/lib/types";
-import { parseTles } from "@/lib/tle";
+import {
+  DEFAULT_RISK_THRESHOLDS,
+  RiskThresholds,
+  Tle,
+  Conjunction,
+} from "@/lib/types";
+import { parseTlesWithStats } from "@/lib/tle";
 import { usePropagation } from "@/hooks/usePropagation";
-import { bruteForce, gridScreen, topClosest } from "@/lib/screening";
+import { bruteForce, gridScreen } from "@/lib/screening";
 import AppHeader from "@/components/AppHeader";
 import ConjunctionTable from "@/components/ConjunctionTable";
 
@@ -41,10 +46,14 @@ const THRESHOLDS_KM = [25, 50, 100];
 export default function RadarPage() {
   const [rawTleText, setRawTleText] = useState("");
   const [tleError, setTleError] = useState("");
+  const [simulationStartMs, setSimulationStartMs] = useState<number | null>(null);
   const [satelliteCount, setSatelliteCount] = useState(1000);
   const [workerCount, setWorkerCount] = useState(4);
   const [simSpeed, setSimSpeed] = useState(5);
   const [thresholdKm, setThresholdKm] = useState(50);
+  const [riskThresholds, setRiskThresholds] = useState<RiskThresholds>(
+    DEFAULT_RISK_THRESHOLDS
+  );
   const [isScreening, setIsScreening] = useState(false);
   const [screeningStats, setScreeningStats] = useState<{
     bruteTimeMs: number;
@@ -52,6 +61,7 @@ export default function RadarPage() {
     speedup: number;
     pairCount: number;
     matches: boolean;
+    simTimestampMs: number;
   } | null>(null);
   const [conjunctions, setConjunctions] = useState<Conjunction[]>([]);
   const [selectedPair, setSelectedPair] = useState<[number, number] | null>(null);
@@ -61,6 +71,7 @@ export default function RadarPage() {
 
   useEffect(() => {
     let active = true;
+    setSimulationStartMs(Date.now());
     fetch("/data/active.txt", { cache: "no-store" })
       .then((response) => {
         if (!response.ok) {
@@ -89,16 +100,32 @@ export default function RadarPage() {
     };
   }, []);
 
-  const tles = useMemo<Tle[]>(() => {
-    if (!rawTleText) return [];
-    return parseTles(rawTleText, satelliteCount);
-  }, [rawTleText, satelliteCount]);
+  const catalog = useMemo(() => {
+    if (!rawTleText || simulationStartMs === null) {
+      return { tles: [] as Tle[], stats: null, error: null as string | null };
+    }
+    try {
+      return {
+        ...parseTlesWithStats(rawTleText, satelliteCount, simulationStartMs),
+        error: null as string | null,
+      };
+    } catch (error) {
+      return {
+        tles: [] as Tle[],
+        stats: null,
+        error: error instanceof Error ? error.message : "Invalid TLE catalog",
+      };
+    }
+  }, [rawTleText, satelliteCount, simulationStartMs]);
+  const tles = catalog.tles;
 
-  const { positionsRef, velocitiesRef, simTimeRef, latencyMs } = usePropagation(
-    tles,
-    workerCount,
-    simSpeed
-  );
+  const {
+    positionsRef,
+    velocitiesRef,
+    simTimeRef,
+    snapshotSimTimeRef,
+    latencyMs,
+  } = usePropagation(tles, workerCount, simSpeed, simulationStartMs ?? undefined);
 
   const throughputSatsPerSec = useMemo(() => {
     if (latencyMs <= 0 || tles.length === 0) return 0;
@@ -106,18 +133,29 @@ export default function RadarPage() {
   }, [tles.length, latencyMs]);
 
   const handleRunScreening = useCallback(() => {
-    if (latencyMs <= 0 || positionsRef.current.length === 0) return;
+    if (
+      latencyMs <= 0 ||
+      positionsRef.current.length === 0 ||
+      !Number.isFinite(snapshotSimTimeRef.current) ||
+      snapshotSimTimeRef.current <= 0
+    ) return;
     setIsScreening(true);
 
     window.setTimeout(() => {
       try {
         const positions = positionsRef.current;
+        const snapshotMs = snapshotSimTimeRef.current;
+        const count = Math.min(tles.length, Math.floor(positions.length / 3));
+        const options = {
+          satIds: tles.slice(0, count).map((tle) => tle.noradId),
+          timestamps: new Array(count).fill(snapshotMs),
+        };
         const bruteStart = performance.now();
-        const brutePairs = bruteForce(positions, thresholdKm);
+        const brutePairs = bruteForce(positions, thresholdKm, options);
         const bruteTimeMs = performance.now() - bruteStart;
 
         const gridStart = performance.now();
-        const gridPairs = gridScreen(positions, thresholdKm);
+        const gridPairs = gridScreen(positions, thresholdKm, options);
         const gridTimeMs = performance.now() - gridStart;
 
         const matches =
@@ -128,22 +166,27 @@ export default function RadarPage() {
               pair.b === gridPairs[index].b &&
               Math.abs(pair.distKm - gridPairs[index].distKm) <= 1e-4
           );
-        const closest = topClosest(gridPairs, 5);
-
         setScreeningStats({
           bruteTimeMs,
           gridTimeMs,
           speedup: bruteTimeMs / Math.max(gridTimeMs, 0.001),
           pairCount: gridPairs.length,
           matches,
+          simTimestampMs: snapshotMs,
         });
-        setConjunctions(closest);
-        setSelectedPair(closest.length > 0 ? [closest[0].a, closest[0].b] : null);
+        setConjunctions(gridPairs);
+        const closestPair = gridPairs.reduce(
+          (closest, pair) => (pair.distKm < closest.distKm ? pair : closest),
+          gridPairs[0]
+        );
+        setSelectedPair(
+          closestPair ? [closestPair.a, closestPair.b] : null
+        );
       } finally {
         setIsScreening(false);
       }
     }, 20);
-  }, [latencyMs, positionsRef, thresholdKm]);
+  }, [latencyMs, positionsRef, snapshotSimTimeRef, thresholdKm, tles]);
 
   const firstTle = tles[0];
 
@@ -151,7 +194,7 @@ export default function RadarPage() {
     <div className="app-shell">
       <AppHeader
         active="radar"
-        status={tleError ? "DATA UNAVAILABLE" : rawTleText ? "CATALOG LOADED" : "LOADING DATA"}
+        status={tleError || catalog.error ? "DATA UNAVAILABLE" : rawTleText ? "CATALOG LOADED" : "LOADING DATA"}
         timestamp={utcTime}
       />
 
@@ -179,12 +222,12 @@ export default function RadarPage() {
           </button>
         </section>
 
-        {tleError && (
+        {(tleError || catalog.error) && (
           <div
             className="mb-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
             role="alert"
           >
-            Could not load the satellite catalog: {tleError}
+            Could not load the satellite catalog: {tleError || catalog.error}
           </div>
         )}
 
@@ -268,7 +311,7 @@ export default function RadarPage() {
                   </div>
                 </ControlGroup>
 
-                <ControlGroup label="Collision threshold" value={`${thresholdKm} km`}>
+                <ControlGroup label="Current-proximity range" value={`${thresholdKm} km`}>
                   <div className="grid grid-cols-3 gap-2">
                     {THRESHOLDS_KM.map((threshold) => (
                       <ChoiceButton
@@ -320,6 +363,18 @@ export default function RadarPage() {
                   </code>
                 </details>
               )}
+              {catalog.stats && (
+                <p className="mt-3 text-[11px] leading-5 text-slate-500">
+                  {catalog.stats.totalRecords.toLocaleString()} TLE records ·{" "}
+                  {catalog.stats.uniqueRecords.toLocaleString()} unique NORAD IDs ·{" "}
+                  {catalog.stats.duplicateRecordsRemoved.toLocaleString()} duplicate/alternate records removed
+                  {catalog.stats.alternateEpochRecordsSkipped > 0
+                    ? ` (${catalog.stats.alternateEpochRecordsSkipped} alternate epochs)`
+                    : ""}
+                  {" · "}
+                  {catalog.stats.malformedSkipped.toLocaleString()} malformed records skipped
+                </p>
+              )}
             </section>
           </aside>
 
@@ -329,7 +384,7 @@ export default function RadarPage() {
                 <div>
                   <h2 className="text-base font-bold text-[#0b1f33]">Earth and satellite visualization</h2>
                   <p className="mt-0.5 text-xs text-slate-500">
-                    Earth-fixed texture rotation · satellite positions in ECI · drag to rotate, scroll to zoom
+                    Earth-fixed texture rotation · satellite positions in TEME · drag to rotate, scroll to zoom
                   </p>
                 </div>
                 <span className="inline-flex items-center gap-2 rounded-full bg-[#2a9d8f]/10 px-3 py-1.5 text-xs font-semibold text-[#18766c]">
@@ -341,8 +396,10 @@ export default function RadarPage() {
                 <Globe
                   positionsRef={positionsRef}
                   simTimeRef={simTimeRef}
+                  snapshotSimTimeRef={snapshotSimTimeRef}
                   count={tles.length}
                   pair={selectedPair}
+                  tles={tles}
                   focusedObject={focusedObject}
                 />
               </div>
@@ -394,6 +451,8 @@ export default function RadarPage() {
                 selectedPair={selectedPair}
                 onSelectPair={setSelectedPair}
                 tles={tles}
+                thresholds={riskThresholds}
+                simTimestampMs={screeningStats?.simTimestampMs ?? null}
               />
             </section>
           </div>
@@ -403,6 +462,7 @@ export default function RadarPage() {
       <CollisionPanel
         positionsRef={positionsRef}
         velocitiesRef={velocitiesRef}
+        snapshotSimTimeRef={snapshotSimTimeRef}
         totalObjects={tles.length}
         tles={tles}
         selectedPair={selectedPair}
@@ -410,6 +470,7 @@ export default function RadarPage() {
           setSelectedPair(pair);
           if (pair) setFocusedObject(pair[0]);
         }}
+        onRiskThresholdsChange={setRiskThresholds}
         onSelectEvent={(event) => {
           if (event) setFocusedObject(event.objectA);
         }}

@@ -1,12 +1,12 @@
 "use client";
 
-import React, { useMemo, useRef, useState, Suspense } from "react";
+import React, { useEffect, useMemo, useRef, useState, Suspense } from "react";
 import { Canvas, useFrame } from "@react-three/fiber";
-import { OrbitControls, Stars, useTexture } from "@react-three/drei";
+import { Html, OrbitControls, Stars, useTexture } from "@react-three/drei";
 import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
 import * as THREE from "three";
-import { gstime } from "../lib/satellite";
-import type { Tle } from "../lib/types";
+import { gstime, propagate, twoline2satrec } from "../lib/satellite";
+import type { RiskLevel, Tle } from "../lib/types";
 import { RotateCcw, Pause, Play } from "lucide-react";
 
 export interface CollisionEventVisual {
@@ -32,6 +32,65 @@ export interface GlobeProps {
 
 const SCALE = 1 / 1000;
 const BODY_RADIUS = 6.371;
+const MAX_MULTI_EVENTS = 32;
+const MAX_PAIRS_PER_RISK = 4;
+
+const RISK_HEX: Record<RiskLevel, string> = {
+  high: "#f43f5e",
+  medium: "#f59e0b",
+  low: "#2dd4bf",
+};
+
+const ORBIT_PRIMARY_A = "#38bdf8";
+const ORBIT_PRIMARY_B = "#fbbf24";
+
+const RISK_PRIORITY: Record<RiskLevel, number> = {
+  high: 3,
+  medium: 2,
+  low: 1,
+};
+
+/**
+ * Compute an exact SGP4 orbit loop or trajectory arc in Three.js scene coordinates.
+ */
+function computeOrbitPositions(
+  tle: Tle,
+  centerTimeMs: number,
+  segments = 128,
+  fractionOfPeriod = 1.0
+): Float32Array | null {
+  try {
+    const satrec = twoline2satrec(tle.line1, tle.line2);
+    if (!satrec || satrec.error !== 0) return null;
+
+    const meanMotion = satrec.no; // rad/min
+    const rawPeriodMin = meanMotion > 0 ? (2 * Math.PI) / meanMotion : 95;
+    const periodMin = Math.min(1500, Math.max(45, rawPeriodMin));
+    const spanMs = periodMin * 60_000 * fractionOfPeriod;
+    const startMs = centerTimeMs - spanMs * 0.5;
+
+    const coords: number[] = [];
+    for (let i = 0; i <= segments; i++) {
+      const tMs = startMs + (i / segments) * spanMs;
+      const posVel = propagate(satrec, new Date(tMs));
+      if (
+        posVel &&
+        posVel.position &&
+        typeof posVel.position !== "boolean" &&
+        Number.isFinite(posVel.position.x) &&
+        Number.isFinite(posVel.position.y) &&
+        Number.isFinite(posVel.position.z)
+      ) {
+        const p = posVel.position;
+        coords.push(p.x * SCALE, p.z * SCALE, -p.y * SCALE);
+      }
+    }
+
+    return coords.length >= 6 ? new Float32Array(coords) : null;
+  } catch {
+    return null;
+  }
+}
 
 /* ══════════════════════════════════════════════════════════════════
    1. EARTH — Full 360° Sphere with Realistic NASA Blue Marble Map,
@@ -145,51 +204,95 @@ function CameraFocusController({
   pair,
   focusedObject,
   controlsRef,
+  userInteractingRef,
+  transitionActiveRef,
 }: {
   positionsRef: React.MutableRefObject<Float32Array>;
   pair: [number, number] | null;
   focusedObject: number | null | undefined;
   controlsRef: React.RefObject<OrbitControlsImpl | null>;
+  userInteractingRef: React.MutableRefObject<boolean>;
+  transitionActiveRef: React.MutableRefObject<boolean>;
 }) {
   const targetVec = useRef(new THREE.Vector3(0, 0, 0));
-  const isFocusing = useRef(false);
+  const desiredPosVec = useRef(new THREE.Vector3());
+  const dirVec = useRef(new THREE.Vector3());
+  const originVec = useRef(new THREE.Vector3(0, 0, 0));
 
-  useFrame(({ camera }) => {
+  const pairA = pair ? pair[0] : null;
+  const pairB = pair ? pair[1] : null;
+
+  useEffect(() => {
+    transitionActiveRef.current = true;
+  }, [pairA, pairB, focusedObject, transitionActiveRef]);
+
+  useFrame(({ camera }, delta) => {
     if (!controlsRef.current) return;
+    if (userInteractingRef.current || !transitionActiveRef.current) return;
 
-    let targetIdx: number | null = null;
-    if (pair) targetIdx = pair[0];
-    else if (typeof focusedObject === 'number' && focusedObject >= 0) targetIdx = focusedObject;
+    const alpha = 1 - Math.exp(-5.5 * Math.min(delta, 0.05));
+    let hasTarget = false;
+    let preferredDist = 4.5;
 
-    if (targetIdx !== null) {
+    if (pair) {
       const src = positionsRef.current;
-      const o = targetIdx * 3;
+      const oA = pair[0] * 3;
+      const oB = pair[1] * 3;
+      const validA =
+        src &&
+        oA + 2 < src.length &&
+        Number.isFinite(src[oA]) &&
+        Number.isFinite(src[oA + 1]) &&
+        Number.isFinite(src[oA + 2]);
+      const validB =
+        src &&
+        oB + 2 < src.length &&
+        Number.isFinite(src[oB]) &&
+        Number.isFinite(src[oB + 1]) &&
+        Number.isFinite(src[oB + 2]);
+
+      if (validA && validB) {
+        const sx = ((src[oA] + src[oB]) * 0.5) * SCALE;
+        const sy = ((src[oA + 2] + src[oB + 2]) * 0.5) * SCALE;
+        const sz = (-(src[oA + 1] + src[oB + 1]) * 0.5) * SCALE;
+        targetVec.current.set(sx, sy, sz);
+        hasTarget = true;
+        preferredDist = 4.2;
+      } else if (validA) {
+        targetVec.current.set(src[oA] * SCALE, src[oA + 2] * SCALE, -src[oA + 1] * SCALE);
+        hasTarget = true;
+      }
+    } else if (typeof focusedObject === "number" && focusedObject >= 0) {
+      const src = positionsRef.current;
+      const o = focusedObject * 3;
       if (src && o + 2 < src.length) {
         const x = src[o], y = src[o + 1], z = src[o + 2];
         if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
-          const sx = x * SCALE, sy = z * SCALE, sz = -y * SCALE;
-          targetVec.current.set(sx, sy, sz);
-          isFocusing.current = true;
-        } else {
-          isFocusing.current = false;
+          targetVec.current.set(x * SCALE, z * SCALE, -y * SCALE);
+          hasTarget = true;
+          preferredDist = 5.5;
         }
-      } else {
-        isFocusing.current = false;
       }
-    } else {
-      isFocusing.current = false;
     }
 
-    if (isFocusing.current) {
-      // Smoothly lerp OrbitControls target to focused satellite position
-      controlsRef.current.target.lerp(targetVec.current, 0.08);
-
-      // Maintain a safe camera distance (approx 4.5 units from target)
-      const dist = camera.position.distanceTo(controlsRef.current.target);
-      if (dist > 7.0) {
-        const dir = new THREE.Vector3().subVectors(camera.position, controlsRef.current.target).normalize();
-        const desiredPos = new THREE.Vector3().copy(controlsRef.current.target).addScaledVector(dir, 6.0);
-        camera.position.lerp(desiredPos, 0.05);
+    if (hasTarget) {
+      controlsRef.current.target.lerp(targetVec.current, alpha);
+      const currentDist = camera.position.distanceTo(controlsRef.current.target);
+      if (currentDist > preferredDist + 1.5) {
+        dirVec.current.subVectors(camera.position, controlsRef.current.target).normalize();
+        desiredPosVec.current
+          .copy(controlsRef.current.target)
+          .addScaledVector(dirVec.current, preferredDist);
+        camera.position.lerp(desiredPosVec.current, alpha);
+      }
+      if (controlsRef.current.target.distanceTo(targetVec.current) < 0.04) {
+        transitionActiveRef.current = false;
+      }
+    } else {
+      controlsRef.current.target.lerp(originVec.current, alpha);
+      if (controlsRef.current.target.distanceTo(originVec.current) < 0.04) {
+        controlsRef.current.target.copy(originVec.current);
+        transitionActiveRef.current = false;
       }
     }
   });
@@ -198,34 +301,198 @@ function CameraFocusController({
 }
 
 /* ══════════════════════════════════════════════════════════════════
-   Satellite Point Cloud & Highlighted Conjunction Pairs
+   Exact SGP4 Orbit Paths for Conjunction Satellites (High / Med / Low)
+══════════════════════════════════════════════════════════════════ */
+interface OrbitEntry {
+  satIdx: number;
+  color: string;
+  opacity: number;
+  priority: number;
+  segments: number;
+  fractionOfPeriod: number;
+  isSelected: boolean;
+}
+
+function ConjunctionOrbits({
+  tles,
+  pair,
+  collisionEvents,
+  visibleRisks,
+  simTimeRef,
+  snapshotSimTimeRef,
+}: {
+  tles: Tle[];
+  pair: [number, number] | null;
+  collisionEvents: CollisionEventVisual[];
+  visibleRisks: Record<RiskLevel, boolean>;
+  simTimeRef: React.MutableRefObject<number>;
+  snapshotSimTimeRef?: React.MutableRefObject<number>;
+}) {
+  const groupRef = useRef<THREE.Group>(null);
+
+  useEffect(() => {
+    const group = groupRef.current;
+    if (!group) return;
+
+    while (group.children.length > 0) {
+      const child = group.children[0] as THREE.Line;
+      group.remove(child);
+      child.geometry?.dispose();
+      if (child.material) {
+        (child.material as THREE.Material).dispose();
+      }
+    }
+
+    if (!tles.length) return;
+
+    const centerTimeMs =
+      snapshotSimTimeRef?.current && snapshotSimTimeRef.current > 0
+        ? snapshotSimTimeRef.current
+        : simTimeRef.current > 0
+          ? simTimeRef.current
+          : Date.now();
+
+    const orbitMap = new Map<number, OrbitEntry>();
+
+    // When inspecting a specific pair, isolate ONLY their two orbits for maximum clarity
+    if (pair) {
+      if (pair[0] >= 0 && pair[0] < tles.length) {
+        orbitMap.set(pair[0], {
+          satIdx: pair[0],
+          color: ORBIT_PRIMARY_A,
+          opacity: 0.78,
+          priority: 10,
+          segments: 180,
+          fractionOfPeriod: 1.0,
+          isSelected: true,
+        });
+      }
+      if (pair[1] >= 0 && pair[1] < tles.length) {
+        orbitMap.set(pair[1], {
+          satIdx: pair[1],
+          color: ORBIT_PRIMARY_B,
+          opacity: 0.78,
+          priority: 10,
+          segments: 180,
+          fractionOfPeriod: 1.0,
+          isSelected: true,
+        });
+      }
+    } else {
+      const tierCounts: Record<RiskLevel, number> = { high: 0, medium: 0, low: 0 };
+
+      // Sort by risk tier (high -> medium -> low), then closest distance
+      const sortedEvents = [...collisionEvents].sort((a, b) => {
+        const diff = RISK_PRIORITY[b.riskLevel] - RISK_PRIORITY[a.riskLevel];
+        return diff !== 0 ? diff : a.distance - b.distance;
+      });
+
+      for (const ev of sortedEvents) {
+        if (!visibleRisks[ev.riskLevel]) continue;
+        if (tierCounts[ev.riskLevel] >= MAX_PAIRS_PER_RISK) continue;
+        tierCounts[ev.riskLevel] += 1;
+
+        const color = RISK_HEX[ev.riskLevel];
+        const opacity =
+          ev.riskLevel === "high" ? 0.42 : ev.riskLevel === "medium" ? 0.30 : 0.22;
+        const fractionOfPeriod =
+          ev.riskLevel === "high" ? 1.0 : ev.riskLevel === "medium" ? 0.35 : 0.25;
+        const segments =
+          ev.riskLevel === "high" ? 144 : ev.riskLevel === "medium" ? 72 : 56;
+        const priority = RISK_PRIORITY[ev.riskLevel];
+
+        for (const satIdx of [ev.objectA, ev.objectB]) {
+          if (satIdx < 0 || satIdx >= tles.length) continue;
+          const existing = orbitMap.get(satIdx);
+          if (!existing || priority > existing.priority) {
+            orbitMap.set(satIdx, {
+              satIdx,
+              color,
+              opacity,
+              priority,
+              segments,
+              fractionOfPeriod,
+              isSelected: false,
+            });
+          }
+        }
+      }
+    }
+
+    const lines: THREE.Line[] = [];
+    for (const entry of orbitMap.values()) {
+      const positions = computeOrbitPositions(
+        tles[entry.satIdx],
+        centerTimeMs,
+        entry.segments,
+        entry.fractionOfPeriod
+      );
+      if (!positions) continue;
+
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+      const material = new THREE.LineBasicMaterial({
+        color: entry.color,
+        transparent: true,
+        opacity: entry.opacity,
+        depthWrite: false,
+      });
+      const line = new THREE.Line(geometry, material);
+      line.renderOrder = entry.isSelected ? 4 : 2;
+      group.add(line);
+      lines.push(line);
+    }
+
+    return () => {
+      for (const line of lines) {
+        group.remove(line);
+        line.geometry.dispose();
+        (line.material as THREE.Material).dispose();
+      }
+    };
+  }, [tles, pair, collisionEvents, visibleRisks, simTimeRef, snapshotSimTimeRef]);
+
+  return <group ref={groupRef} />;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+   Satellite Point Cloud & Animated Conjunction Markers
 ══════════════════════════════════════════════════════════════════ */
 function SatelliteFleet({
   positionsRef,
   count,
   pair,
+  tles = [],
   collisionEvents = [],
+  visibleRisks,
 }: {
   positionsRef: React.MutableRefObject<Float32Array>;
   count: number;
   pair: [number, number] | null;
+  tles?: Tle[];
   collisionEvents?: CollisionEventVisual[];
+  visibleRisks: Record<RiskLevel, boolean>;
 }) {
   const pointsRef = useRef<THREE.Points>(null);
-  const markerARef = useRef<THREE.Mesh>(null);
+  const markerARef = useRef<THREE.Group>(null);
+  const markerARingRef = useRef<THREE.Mesh>(null);
   const markerBRef = useRef<THREE.Group>(null);
+  const markerBRingRef = useRef<THREE.Mesh>(null);
+  const midpointRef = useRef<THREE.Group>(null);
+  const distBadgeRef = useRef<HTMLDivElement>(null);
   const lineRef = useRef<THREE.Line>(null);
   const multiLinesRef = useRef<THREE.LineSegments>(null);
+  const multiBeaconsRef = useRef<THREE.InstancedMesh>(null);
 
   const selectedLineObj = useMemo(
     () =>
       new THREE.Line(
         new THREE.BufferGeometry(),
         new THREE.LineBasicMaterial({
-          color: "#ef4444",
-          linewidth: 2,
+          color: "#f43f5e",
+          linewidth: 1.5,
           transparent: true,
-          opacity: 0.95,
+          opacity: 0.85,
         })
       ),
     []
@@ -235,13 +502,23 @@ function SatelliteFleet({
 
   const dotColor = "#93c5fd";
 
-  // Max 32 simultaneous conjunction visual lines
-  const multiLinePositions = useMemo(() => new Float32Array(32 * 6), []);
-  const multiLineColors = useMemo(() => new Float32Array(32 * 6), []);
+  const filteredEvents = useMemo(
+    () => collisionEvents.filter((ev) => visibleRisks[ev.riskLevel]).slice(0, MAX_MULTI_EVENTS),
+    [collisionEvents, visibleRisks]
+  );
 
-  useFrame(() => {
+  // Max 32 simultaneous conjunction visual lines
+  const multiLinePositions = useMemo(() => new Float32Array(MAX_MULTI_EVENTS * 6), []);
+  const multiLineColors = useMemo(() => new Float32Array(MAX_MULTI_EVENTS * 6), []);
+  const tempMatrix = useMemo(() => new THREE.Matrix4(), []);
+  const tempPos = useMemo(() => new THREE.Vector3(), []);
+  const tempScale = useMemo(() => new THREE.Vector3(), []);
+  const tempColor = useMemo(() => new THREE.Color(), []);
+
+  useFrame(({ clock, camera }) => {
     if (!pointsRef.current) return;
 
+    const elapsed = clock.getElapsedTime();
     const src = positionsRef.current;
     const posAttr = pointsRef.current.geometry.attributes.position as THREE.BufferAttribute;
     const dst = posAttr.array as Float32Array;
@@ -273,46 +550,104 @@ function SatelliteFleet({
     pointsRef.current.geometry.setDrawRange(0, validPointCount);
     posAttr.needsUpdate = true;
 
+    // Dim background fleet when inspecting a specific conjunction
+    const ptsMat = pointsRef.current.material as THREE.PointsMaterial;
+    ptsMat.opacity = pair ? 0.35 : 0.85;
+    ptsMat.size = pair ? 0.07 : 0.088;
+
+    // Target A: Compact Cyan Core + Camera-facing Precision Reticle Ring
     if (markerARef.current) {
       if (posA) {
         markerARef.current.position.set(...posA);
         markerARef.current.visible = true;
+        if (markerARingRef.current) {
+          markerARingRef.current.quaternion.copy(camera.quaternion);
+          (markerARingRef.current.material as THREE.MeshBasicMaterial).opacity =
+            0.72 + 0.22 * Math.sin(elapsed * 2.2);
+        }
       } else {
         markerARef.current.visible = false;
       }
     }
 
+    // Target B: Compact Rose Core + Concentric Outer Camera-facing Reticle Ring
     if (markerBRef.current) {
       if (posB) {
         markerBRef.current.position.set(...posB);
         markerBRef.current.visible = true;
+        if (markerBRingRef.current) {
+          markerBRingRef.current.quaternion.copy(camera.quaternion);
+          (markerBRingRef.current.material as THREE.MeshBasicMaterial).opacity =
+            0.72 + 0.22 * Math.cos(elapsed * 2.2);
+        }
       } else {
         markerBRef.current.visible = false;
       }
     }
 
+    // Selected pair separation vector & live midpoint distance badge
     if (lineRef.current) {
-      if (posA && posB) {
+      if (posA && posB && pair) {
         lineRef.current.geometry.setFromPoints([
           new THREE.Vector3(...posA),
           new THREE.Vector3(...posB),
         ]);
         lineRef.current.visible = true;
+
+        const oA = pair[0] * 3;
+        const oB = pair[1] * 3;
+        const dx = src[oA] - src[oB];
+        const dy = src[oA + 1] - src[oB + 1];
+        const dz = src[oA + 2] - src[oB + 2];
+        const distKm = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+        const lineMat = selectedLineObj.material as THREE.LineBasicMaterial;
+        if (distKm <= 10) {
+          lineMat.color.set(RISK_HEX.high);
+          lineMat.opacity = 0.92;
+        } else if (distKm <= 50) {
+          lineMat.color.set(RISK_HEX.medium);
+          lineMat.opacity = 0.85;
+        } else {
+          lineMat.color.set("#94a3b8");
+          lineMat.opacity = 0.65;
+        }
+
+        if (midpointRef.current) {
+          midpointRef.current.position.set(
+            (posA[0] + posB[0]) * 0.5,
+            (posA[1] + posB[1]) * 0.5,
+            (posA[2] + posB[2]) * 0.5
+          );
+          midpointRef.current.visible = true;
+        }
+        if (distBadgeRef.current) {
+          distBadgeRef.current.textContent = `${distKm.toFixed(1)} km`;
+          distBadgeRef.current.style.borderColor =
+            distKm <= 10
+              ? "rgba(244, 63, 94, 0.65)"
+              : distKm <= 50
+                ? "rgba(245, 158, 11, 0.65)"
+                : "rgba(148, 163, 184, 0.45)";
+          distBadgeRef.current.style.color =
+            distKm <= 10 ? "#fda4af" : distKm <= 50 ? "#fcd34d" : "#cbd5e1";
+        }
       } else {
         lineRef.current.visible = false;
+        if (midpointRef.current) midpointRef.current.visible = false;
       }
     }
 
-    // Update multi-collision visual lines
-    if (multiLinesRef.current && collisionEvents && collisionEvents.length > 0) {
-      const maxLines = Math.min(32, collisionEvents.length);
+    // Hide background multi-pair clutter whenever inspecting a selected pair
+    if (!pair && multiLinesRef.current && filteredEvents.length > 0) {
+      const maxLines = filteredEvents.length;
       const geom = multiLinesRef.current.geometry;
       const linePos = geom.attributes.position.array as Float32Array;
       const lineCols = geom.attributes.color.array as Float32Array;
 
       let validSegments = 0;
       for (let e = 0; e < maxLines; e++) {
-        const ev = collisionEvents[e];
+        const ev = filteredEvents[e];
         const oA = ev.objectA * 3;
         const oB = ev.objectB * 3;
 
@@ -333,30 +668,52 @@ function SatelliteFleet({
           linePos[pIdx] = xA; linePos[pIdx + 1] = yA; linePos[pIdx + 2] = zA;
           linePos[pIdx + 3] = xB; linePos[pIdx + 4] = yB; linePos[pIdx + 5] = zB;
 
-          // Color by risk: High = Red, Med = Amber, Low = Emerald
-          const cr = ev.riskLevel === 'high' ? 0.94 : ev.riskLevel === 'medium' ? 0.96 : 0.06;
-          const cg = ev.riskLevel === 'high' ? 0.27 : ev.riskLevel === 'medium' ? 0.62 : 0.72;
-          const cb = ev.riskLevel === 'high' ? 0.27 : ev.riskLevel === 'medium' ? 0.04 : 0.51;
+          const cr = ev.riskLevel === "high" ? 0.96 : ev.riskLevel === "medium" ? 0.96 : 0.18;
+          const cg = ev.riskLevel === "high" ? 0.25 : ev.riskLevel === "medium" ? 0.62 : 0.83;
+          const cb = ev.riskLevel === "high" ? 0.37 : ev.riskLevel === "medium" ? 0.04 : 0.75;
 
           lineCols[pIdx] = cr; lineCols[pIdx + 1] = cg; lineCols[pIdx + 2] = cb;
           lineCols[pIdx + 3] = cr; lineCols[pIdx + 4] = cg; lineCols[pIdx + 5] = cb;
+
+          if (multiBeaconsRef.current) {
+            const pulseFreq = ev.riskLevel === "high" ? 2.4 : ev.riskLevel === "medium" ? 1.6 : 1.0;
+            const baseSize = ev.riskLevel === "high" ? 0.08 : ev.riskLevel === "medium" ? 0.06 : 0.045;
+            const s = baseSize * (1 + 0.2 * Math.sin(elapsed * pulseFreq + e));
+            tempPos.set((xA + xB) * 0.5, (yA + yB) * 0.5, (zA + zB) * 0.5);
+            tempScale.setScalar(s);
+            tempMatrix.compose(tempPos, camera.quaternion, tempScale);
+            multiBeaconsRef.current.setMatrixAt(validSegments, tempMatrix);
+            tempColor.setRGB(cr, cg, cb);
+            multiBeaconsRef.current.setColorAt(validSegments, tempColor);
+          }
 
           validSegments++;
         }
       }
 
-      for (let p = validSegments * 6; p < 32 * 6; p++) {
+      for (let p = validSegments * 6; p < MAX_MULTI_EVENTS * 6; p++) {
         linePos[p] = 0;
       }
       geom.attributes.position.needsUpdate = true;
       geom.attributes.color.needsUpdate = true;
       multiLinesRef.current.visible = validSegments > 0;
-    } else if (multiLinesRef.current) {
-      multiLinesRef.current.visible = false;
+
+      if (multiBeaconsRef.current) {
+        multiBeaconsRef.current.count = validSegments;
+        multiBeaconsRef.current.instanceMatrix.needsUpdate = true;
+        if (multiBeaconsRef.current.instanceColor) {
+          multiBeaconsRef.current.instanceColor.needsUpdate = true;
+        }
+        multiBeaconsRef.current.visible = validSegments > 0;
+      }
+    } else {
+      if (multiLinesRef.current) multiLinesRef.current.visible = false;
+      if (multiBeaconsRef.current) multiBeaconsRef.current.visible = false;
     }
   });
 
-  const markerAColor = "#38bdf8";
+  const labelA = pair ? tles[pair[0]]?.name || `SAT #${pair[0]}` : "";
+  const labelB = pair ? tles[pair[1]]?.name || `SAT #${pair[1]}` : "";
 
   return (
     <>
@@ -368,27 +725,68 @@ function SatelliteFleet({
           size={0.088}
           color={dotColor}
           transparent
-          opacity={0.88}
+          opacity={0.85}
           sizeAttenuation
         />
       </points>
 
-      {/* Primary Target Marker A (Solid Cyan Core) */}
-      <mesh ref={markerARef} visible={false}>
-        <sphereGeometry args={[0.16, 16, 16]} />
-        <meshBasicMaterial color={markerAColor} />
-      </mesh>
+      {/* Primary Target Marker A (Cyan Core + Inner Concentric Reticle) */}
+      <group ref={markerARef} visible={false}>
+        <mesh>
+          <sphereGeometry args={[0.042, 16, 16]} />
+          <meshBasicMaterial color="#38bdf8" />
+        </mesh>
+        <mesh ref={markerARingRef}>
+          <ringGeometry args={[0.082, 0.098, 36]} />
+          <meshBasicMaterial color="#38bdf8" side={THREE.DoubleSide} transparent opacity={0.85} depthWrite={false} />
+        </mesh>
+        {pair && (
+          <Html position={[0, 0, 0]} style={{ pointerEvents: "none" }}>
+            <div
+              style={{ transform: "translate(-50%, calc(-100% - 18px))" }}
+              className="max-w-[68px] truncate whitespace-nowrap rounded border border-sky-400/35 bg-slate-950/80 px-1 py-0 font-mono text-[7px] leading-[12px] font-medium text-sky-300 backdrop-blur-sm select-none"
+            >
+              {labelA}
+            </div>
+          </Html>
+        )}
+      </group>
 
-      {/* Primary Target Marker B (Outer Wireframe Halo + Core so overlapping pairs stay distinguishable) */}
+      {/* Primary Target Marker B (Amber-Gold Core + Outer Concentric Reticle) */}
       <group ref={markerBRef} visible={false}>
         <mesh>
-          <sphereGeometry args={[0.28, 12, 12]} />
-          <meshBasicMaterial color="#ef4444" wireframe transparent opacity={0.95} />
+          <sphereGeometry args={[0.042, 16, 16]} />
+          <meshBasicMaterial color={ORBIT_PRIMARY_B} />
         </mesh>
-        <mesh>
-          <sphereGeometry args={[0.1, 12, 12]} />
-          <meshBasicMaterial color="#fb7185" />
+        <mesh ref={markerBRingRef}>
+          <ringGeometry args={[0.114, 0.132, 36]} />
+          <meshBasicMaterial color={ORBIT_PRIMARY_B} side={THREE.DoubleSide} transparent opacity={0.85} depthWrite={false} />
         </mesh>
+        {pair && (
+          <Html position={[0, 0, 0]} style={{ pointerEvents: "none" }}>
+            <div
+              style={{ transform: "translate(-50%, 18px)" }}
+              className="max-w-[68px] truncate whitespace-nowrap rounded border border-amber-400/35 bg-slate-950/80 px-1 py-0 font-mono text-[7px] leading-[12px] font-medium text-amber-300 backdrop-blur-sm select-none"
+            >
+              {labelB}
+            </div>
+          </Html>
+        )}
+      </group>
+
+      {/* Midpoint Live Separation Distance Pill */}
+      <group ref={midpointRef} visible={false}>
+        {pair && (
+          <Html position={[0, 0, 0]} style={{ pointerEvents: "none" }}>
+            <div
+              ref={distBadgeRef}
+              style={{ transform: "translate(18px, -50%)" }}
+              className="whitespace-nowrap rounded-full border border-slate-400/35 bg-slate-950/85 px-1.5 py-0 font-mono text-[7px] leading-[12px] font-medium text-slate-200 backdrop-blur-sm select-none shadow-sm"
+            >
+              — km
+            </div>
+          </Html>
+        )}
       </group>
 
       {/* Selected Pair Conjunction Link Line */}
@@ -400,8 +798,14 @@ function SatelliteFleet({
           <bufferAttribute attach="attributes-position" args={[multiLinePositions, 3]} />
           <bufferAttribute attach="attributes-color" args={[multiLineColors, 3]} />
         </bufferGeometry>
-        <lineBasicMaterial vertexColors transparent opacity={0.75} linewidth={1.5} />
+        <lineBasicMaterial vertexColors transparent opacity={0.55} linewidth={1} />
       </lineSegments>
+
+      {/* Multi-Pair Calm Midpoint Risk Beacons */}
+      <instancedMesh ref={multiBeaconsRef} args={[undefined, undefined, MAX_MULTI_EVENTS]} visible={false}>
+        <ringGeometry args={[0.7, 1.0, 24]} />
+        <meshBasicMaterial side={THREE.DoubleSide} transparent opacity={0.65} depthWrite={false} />
+      </instancedMesh>
     </>
   );
 }
@@ -420,11 +824,33 @@ export default function Globe({
   focusedObject = null,
 }: GlobeProps) {
   const [isPaused, setIsPaused] = useState(false);
+  const [visibleRisks, setVisibleRisks] = useState<Record<RiskLevel, boolean>>({
+    high: true,
+    medium: true,
+    low: true,
+  });
   const [pairTelemetry, setPairTelemetry] = useState<{
     distKm: number | null;
     simTimeIso: string | null;
   }>({ distKm: null, simTimeIso: null });
   const controlsRef = useRef<OrbitControlsImpl>(null);
+  const userInteractingRef = useRef(false);
+  const transitionActiveRef = useRef(false);
+  const hasFocusTarget = Boolean(
+    pair || (typeof focusedObject === "number" && focusedObject >= 0)
+  );
+
+  const riskCounts = useMemo(() => {
+    const counts: Record<RiskLevel, number> = { high: 0, medium: 0, low: 0 };
+    for (const ev of collisionEvents) {
+      counts[ev.riskLevel] += 1;
+    }
+    return counts;
+  }, [collisionEvents]);
+
+  const toggleRisk = (level: RiskLevel) => {
+    setVisibleRisks((prev) => ({ ...prev, [level]: !prev[level] }));
+  };
 
   React.useEffect(() => {
     if (!pair) {
@@ -460,6 +886,7 @@ export default function Globe({
 
   /* Reset camera position & OrbitControls target */
   const handleResetCamera = () => {
+    transitionActiveRef.current = false;
     if (controlsRef.current) {
       controlsRef.current.reset();
     }
@@ -512,7 +939,19 @@ export default function Globe({
           positionsRef={positionsRef}
           count={count}
           pair={pair}
+          tles={tles}
           collisionEvents={collisionEvents}
+          visibleRisks={visibleRisks}
+        />
+
+        {/* ── Exact SGP4 Orbit Paths for Conjunction Satellites ── */}
+        <ConjunctionOrbits
+          tles={tles}
+          pair={pair}
+          collisionEvents={collisionEvents}
+          visibleRisks={visibleRisks}
+          simTimeRef={simTimeRef}
+          snapshotSimTimeRef={snapshotSimTimeRef}
         />
 
         {/* ── Camera Focus Controller ── */}
@@ -521,20 +960,30 @@ export default function Globe({
           pair={pair}
           focusedObject={focusedObject}
           controlsRef={controlsRef}
+          userInteractingRef={userInteractingRef}
+          transitionActiveRef={transitionActiveRef}
         />
 
         {/* ── Smooth Interactive Orbit Controls with Boundaries ── */}
         <OrbitControls
           ref={controlsRef}
-          enablePan={false}
-          minDistance={8.5}
+          enablePan={hasFocusTarget}
+          screenSpacePanning
+          minDistance={hasFocusTarget ? 0.8 : 7.5}
           maxDistance={45}
-          rotateSpeed={0.65}
-          zoomSpeed={0.85}
+          rotateSpeed={0.75}
+          zoomSpeed={1.0}
           autoRotate={false}
           target={[0, 0, 0]}
           enableDamping
-          dampingFactor={0.05}
+          dampingFactor={0.07}
+          onStart={() => {
+            userInteractingRef.current = true;
+            transitionActiveRef.current = false;
+          }}
+          onEnd={() => {
+            userInteractingRef.current = false;
+          }}
         />
       </Canvas>
 
@@ -614,21 +1063,70 @@ export default function Globe({
 
       {/* ── Top-Right Target Conjunction Alert ── */}
       {pair && (
-        <div className="absolute top-3 right-3 max-w-xs rounded-md bg-rose-950/90 backdrop-blur-md border border-rose-500/40 px-3 py-1.5 text-[11px] font-mono text-rose-200 pointer-events-none select-none space-y-0.5">
-          <div className="flex items-center gap-1.5 font-semibold text-rose-300">
-            <span className="h-1.5 w-1.5 rounded-full bg-rose-400 animate-pulse" />
-            <span>
-              {tles[pair[0]]?.name || `SAT #${pair[0]}`} ({tles[pair[0]]?.noradId || pair[0]}) ↔{" "}
+        <div className="absolute top-3 right-3 max-w-xs rounded-md bg-slate-950/85 backdrop-blur-md border border-slate-700/60 px-3 py-1.5 text-[11px] font-mono text-slate-200 pointer-events-none select-none space-y-1">
+          <div className="flex items-center gap-1.5 font-semibold text-slate-100">
+            <span className="h-2 w-2 rounded-full bg-sky-400 shrink-0" />
+            <span className="truncate">
+              {tles[pair[0]]?.name || `SAT #${pair[0]}`} ({tles[pair[0]]?.noradId || pair[0]})
+            </span>
+            <span className="text-slate-400">↔</span>
+            <span className="h-2 w-2 rounded-full bg-amber-400 shrink-0" />
+            <span className="truncate">
               {tles[pair[1]]?.name || `SAT #${pair[1]}`} ({tles[pair[1]]?.noradId || pair[1]})
             </span>
           </div>
-          <div className="text-[10px] text-rose-200/90">
+          <div className="text-[10px] text-slate-300/90">
             Current proximity:{" "}
             <span className="font-bold text-white">
               {pairTelemetry.distKm !== null ? `${pairTelemetry.distKm.toFixed(3)} km` : "—"}
             </span>
             {pairTelemetry.simTimeIso ? ` · ${pairTelemetry.simTimeIso}` : ""}
           </div>
+        </div>
+      )}
+
+      {/* ── Bottom-Left Risk Orbit Filter & Legend ── */}
+      {collisionEvents.length > 0 && (
+        <div
+          style={{
+            backgroundColor: "var(--panel-bg)",
+            borderColor: "var(--panel-border)",
+          }}
+          className="absolute bottom-3 left-3 hidden sm:flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[10px] font-mono backdrop-blur-md select-none"
+        >
+          {(
+            [
+              { level: "high" as const, label: "HIGH", color: RISK_HEX.high },
+              { level: "medium" as const, label: "MED", color: RISK_HEX.medium },
+              { level: "low" as const, label: "LOW", color: RISK_HEX.low },
+            ] as const
+          ).map(({ level, label, color }) => {
+            const active = visibleRisks[level];
+            return (
+              <button
+                key={level}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleRisk(level);
+                }}
+                aria-pressed={active}
+                className={`flex items-center gap-1 rounded px-1.5 py-0.5 transition-opacity cursor-pointer ${
+                  active ? "opacity-100" : "opacity-40"
+                }`}
+                style={{ color: "var(--text-primary, #e2e8f0)" }}
+                title={`Toggle ${label.toLowerCase()} risk orbits and markers`}
+              >
+                <span
+                  className="h-2 w-2 rounded-full"
+                  style={{ backgroundColor: color }}
+                />
+                <span>
+                  {label} ({riskCounts[level]})
+                </span>
+              </button>
+            );
+          })}
         </div>
       )}
     </div>

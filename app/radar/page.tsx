@@ -17,12 +17,14 @@ import {
   RiskThresholds,
   Tle,
   Conjunction,
+  riskOf,
 } from "@/lib/types";
 import { parseTlesWithStats } from "@/lib/tle";
 import { usePropagation } from "@/hooks/usePropagation";
 import { bruteForce, gridScreen } from "@/lib/screening";
 import AppHeader from "@/components/AppHeader";
 import ConjunctionTable from "@/components/ConjunctionTable";
+import type { CollisionEventVisual } from "@/components/Globe";
 
 const CollisionPanel = dynamic(() => import("@/src/ui/collisionPanel"), {
   ssr: false,
@@ -64,6 +66,7 @@ export default function RadarPage() {
     simTimestampMs: number;
   } | null>(null);
   const [conjunctions, setConjunctions] = useState<Conjunction[]>([]);
+  const [panelEvents, setPanelEvents] = useState<CollisionEventVisual[]>([]);
   const [selectedPair, setSelectedPair] = useState<[number, number] | null>(null);
   const [utcTime, setUtcTime] = useState("");
   const [collisionPanelOpen, setCollisionPanelOpen] = useState(false);
@@ -175,6 +178,7 @@ export default function RadarPage() {
           simTimestampMs: snapshotMs,
         });
         setConjunctions(gridPairs);
+        setPanelEvents([]);
         const closestPair = gridPairs.reduce(
           (closest, pair) => (pair.distKm < closest.distKm ? pair : closest),
           gridPairs[0]
@@ -187,6 +191,16 @@ export default function RadarPage() {
       }
     }, 20);
   }, [latencyMs, positionsRef, snapshotSimTimeRef, thresholdKm, tles]);
+
+  const collisionEvents = useMemo<CollisionEventVisual[]>(() => {
+    if (panelEvents.length > 0) return panelEvents;
+    return conjunctions.map((c) => ({
+      objectA: c.a,
+      objectB: c.b,
+      distance: c.distKm,
+      riskLevel: riskOf(c.distKm, riskThresholds),
+    }));
+  }, [panelEvents, conjunctions, riskThresholds]);
 
   const firstTle = tles[0];
 
@@ -400,6 +414,7 @@ export default function RadarPage() {
                   count={tles.length}
                   pair={selectedPair}
                   tles={tles}
+                  collisionEvents={collisionEvents}
                   focusedObject={focusedObject}
                 />
               </div>
@@ -471,6 +486,7 @@ export default function RadarPage() {
           if (pair) setFocusedObject(pair[0]);
         }}
         onRiskThresholdsChange={setRiskThresholds}
+        onEventsChange={setPanelEvents}
         onSelectEvent={(event) => {
           if (event) setFocusedObject(event.objectA);
         }}

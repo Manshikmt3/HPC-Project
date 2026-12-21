@@ -8,7 +8,6 @@ OURE combines an Earth-and-satellite visualization with native CPU benchmarks fo
 npm install
 npm run dev
 ```
-
 Open `http://localhost:3000`. The Earth monitor is at `/radar`; the HPC results dashboard is at `/hpc`.
 
 The monitor retains the existing Earth model, textures, lighting, satellite/orbit rendering, TLE input, JavaScript SGP4 propagation, browser workers, and collision detection. TLEs are checked for matching NORAD IDs and standard 69-character checksums. Exact repeats are collapsed; when one NORAD ID has distinct TLE epochs, the record nearest the fixed simulation start time (or requested HPC epoch) is selected. Different element sets at the same epoch are rejected as ambiguous. The viewer never fabricates satellites when a requested count exceeds the unique catalog. The active snapshot currently contains 1,544 records representing 1,516 NORAD IDs, including 28 exact repeated records and no alternate-epoch records.
